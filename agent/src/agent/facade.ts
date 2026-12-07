@@ -1233,6 +1233,20 @@ class WiredAgentFacade implements AgentRuntimeFacade {
     if (!cfg) throw new Error(`No MCP server named "${name}"`);
     if (!cfg.url) throw new Error("Servers run by a command sign in with keys, not a browser");
     const store = new McpTokenStore(join(ctx.profileHome, "mcp-tokens"), name);
+    // `auth: {type: oauth, client_id_secret, client_secret_secret, scope, params}` reads a
+    // pre-registered OAuth client from the vault, for servers without dynamic client registration (Google).
+    const auth = typeof cfg.auth === "object" ? (cfg.auth as Record<string, unknown>) : null;
+    if (auth && typeof auth.client_id_secret === "string") {
+      const vault = this.#runtime.vault(profile);
+      const clientId = vault.get(auth.client_id_secret);
+      const clientSecret = typeof auth.client_secret_secret === "string" ? vault.get(auth.client_secret_secret) : null;
+      if (!clientId) throw new Error(`Vault has no ${auth.client_id_secret}`);
+      return this.#signInsMcp.start(profile, name, cfg.url, store, redirectUri, {
+        client: { client_id: clientId, ...(clientSecret ? { client_secret: clientSecret } : {}) },
+        scope: typeof auth.scope === "string" ? auth.scope : undefined,
+        extraParams: (auth.params as Record<string, string> | undefined) ?? undefined,
+      });
+    }
     return this.#signInsMcp.start(profile, name, cfg.url, store, redirectUri);
   }
 

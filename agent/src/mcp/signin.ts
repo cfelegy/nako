@@ -76,17 +76,29 @@ export class McpSignIns {
    * server may only accept addresses on this machine); otherwise a new client is registered with
    * the Portal's callback.
    */
-  async start(profile: string, name: string, serverUrl: string, store: McpTokenStore, portalRedirect: string): Promise<McpSignInSnapshot> {
+  async start(
+    profile: string,
+    name: string,
+    serverUrl: string,
+    store: McpTokenStore,
+    portalRedirect: string,
+    // A pre-registered OAuth client (servers without dynamic registration, e.g. Google), scopes and extra auth params.
+    opts: { client?: OAuthClientInformationMixed; scope?: string; extraParams?: Record<string, string> } = {},
+  ): Promise<McpSignInSnapshot> {
     this.#expire();
     if ([...this.#flows.values()].some((f) => f.profile === profile && f.name === name && f.status === "authorization_required")) {
       throw new Error(`A sign-in for ${name} is already open`);
     }
     const info = await discoverOAuthServerInfo(serverUrl, { fetchFn: this.#fetch });
     const metadata = info.authorizationServerMetadata;
+    if (opts.client) store.saveClientInformation({ ...opts.client, redirect_uris: [portalRedirect] } as OAuthClientInformationMixed);
     let client = store.clientInformation();
     let redirectUri: string;
     const registered = client && "redirect_uris" in client ? (client.redirect_uris as string[]) : [];
-    if (client && registered.length > 0) {
+    if (opts.client) {
+      client = { ...opts.client, redirect_uris: [portalRedirect] } as OAuthClientInformationMixed;
+      redirectUri = portalRedirect;
+    } else if (client && registered.length > 0) {
       redirectUri = registered.includes(portalRedirect) ? portalRedirect : registered[0]!;
     } else {
       client = await registerClient(info.authorizationServerUrl, {
@@ -109,9 +121,11 @@ export class McpSignIns {
       metadata,
       clientInformation: client,
       redirectUrl: redirectUri,
+      scope: opts.scope,
       state,
       resource,
     });
+    for (const [k, v] of Object.entries(opts.extraParams ?? {})) authorizationUrl.searchParams.set(k, v);
     const flow: Flow = {
       id: randomBytes(18).toString("base64url"),
       profile,
