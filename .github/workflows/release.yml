@@ -24,11 +24,27 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
-      - name: Build portal from release source
-        working-directory: portal/web
+      - name: Find the newest Rune web build
+        id: web
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          bun install --frozen-lockfile
-          bun run build
+          version=$(gh release download desktop-rune-canary -R "$GITHUB_REPOSITORY" -p latest.json -O - | jq -er .platforms.web.version)
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+      - name: Reuse that build if it is already compressed
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/portal-web
+          key: portal-web-${{ steps.web.outputs.version }}
+      - name: Add the newest Rune web build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAKO_PORTAL_WEB_DIR: ${{ runner.temp }}/portal-web
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq minisign
+          scripts/release/install-portal-web.sh
+          cp -r "$NAKO_PORTAL_WEB_DIR/current/." portal/web-dist
       - name: Package and publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -42,7 +58,8 @@ jobs:
             [[ $status == identical || $status == behind ]] || { echo "$tag is not on main" >&2; exit 1; }
           else
             tag=nightly
-            stable=$(gh release list --exclude-pre-releases --exclude-drafts -L 1 --json tagName -q '.[0].tagName')
+            stable=$(gh release list --exclude-pre-releases --exclude-drafts -L 50 --json tagName -q '[.[].tagName | select(test("^v[0-9]"))][0]')
+            [[ -n $stable ]] || { echo "no stable v* release to name the nightly after" >&2; exit 1; }
             version=${stable#v}-nightly.$(date -u +%Y%m%d%H%M%S).${GITHUB_SHA::7}
           fi
           out=$(mktemp -d)

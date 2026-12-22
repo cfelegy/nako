@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ensureProfileDirs, getProfileHome, listProfiles, parseEnvFile } from "../src/config/index.ts";
+import { sql } from "kysely";
+import { parseEnvFile } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { SessionStore } from "../src/db/sessions.ts";
 import { SkillsStore } from "../src/skills/store.ts";
@@ -25,6 +26,48 @@ afterEach(() => {
 });
 
 describe("SessionStore on Kysely (SQLite)", () => {
+  test("an upgrade keeps colliding owner chats and handoffs separate from member history", async () => {
+    const path = join(makeTempDir("nako-state-"), "state.db");
+    const legacy = await openDatabase(path);
+    try {
+      await sql`INSERT INTO sessions (id, source, profile_name, user_id, chat_id, started_at, parent_session_id, ended_at, end_reason) VALUES
+        ('main', 'portal', 'default', 'owner', 'topic', 1, NULL, NULL, NULL),
+        ('old', 'portal', 'work', 'owner', 'topic', 2, NULL, 3, 'handoff'),
+        ('next', 'portal', 'work', 'owner', 'topic', 3, 'old', NULL, NULL),
+        ('guest', 'portal', 'reader', 'member', 'topic', 4, NULL, NULL, NULL),
+        ('orphan', 'portal', 'unknown', 'member', 'topic', 5, NULL, NULL, NULL),
+        ('untagged', 'portal', 'unknown', NULL, 'prior', 5, NULL, NULL, NULL),
+        ('reserved', 'portal', 'former', NULL, 'other', 6, NULL, NULL, NULL),
+        ('home', 'portal', 'default', NULL, 'inbox', 7, NULL, NULL, NULL),
+        ('notes', 'portal', 'work', NULL, 'inbox', 8, NULL, NULL, NULL),
+        ('external', 'slack', 'work', 'U1', 'C1', 9, NULL, NULL, NULL)`.execute(legacy.db);
+      const store = new SessionStore(legacy);
+      await store.setKv("portal:role:reader", "user");
+      await store.setKv("portal:role:former", "revoked");
+      for (const sessionId of ["old", "guest", "orphan", "reserved"]) {
+        await store.appendMessage({ sessionId, role: "user", content: "marmalade" });
+      }
+    } finally {
+      await legacy.close();
+    }
+    for (let i = 0; i < 2; i++) {
+      const db = await openDatabase(path);
+      try {
+        const store = new SessionStore(db);
+        expect((await store.listSessions()).map(row => row.id).toSorted()).toEqual(["external", "home", "main", "next", "notes"]);
+        expect(await store.findByChatId("slack", "C1")).toBeNull();
+        expect((await store.liveSession("old"))?.id).toBe("next");
+        expect((await store.findByChatId("portal", "topic"))?.id).toBe("main");
+        expect((await store.findByChatId("portal", "inbox"))?.id).toBe("home");
+        expect((await store.searchPortalSessions("marmalade")).map(hit => hit.id)).toEqual(["next"]);
+        expect((await store.searchPortalSessions("marmalade", "reader")).map(hit => hit.id)).toEqual(["guest"]);
+        expect((await store.getSession("orphan"))?.account_id).toBe("unknown");
+      } finally {
+        await db.close();
+      }
+    }
+  });
+
   test("creates sessions, appends messages, searches via FTS5, and records usage", async () => {
     const appDb = await openDatabase(":memory:");
     try {
@@ -33,7 +76,6 @@ describe("SessionStore on Kysely (SQLite)", () => {
         source: "portal",
         chatId: "chat-abc",
         title: "Build bun backend",
-        profileName: "default",
       });
       await store.appendMessage({
         sessionId: sess.id,
@@ -93,11 +135,11 @@ for (const [engine, url] of [["SQLite", ":memory:"], ["Postgres", pgTestUrl]] as
     const db = await openDatabase(url!);
     try {
       const store = new SessionStore(db);
-      const profile = `cache-${crypto.randomUUID()}`;
-      const first = await store.createSession({ source: "portal", profileName: profile });
-      const second = await store.createSession({ source: "portal", profileName: profile });
-      const slack = await store.createSession({ source: "slack", profileName: profile });
-      const other = await store.createSession({ source: "portal", profileName: profile + "-other" });
+      const accountId = `cache-${crypto.randomUUID()}`;
+      const first = await store.createSession({ source: "portal", userId: "member", accountId });
+      const second = await store.createSession({ source: "portal", userId: "member", accountId });
+      const slack = await store.createSession({ source: "slack", accountId });
+      const other = await store.createSession({ source: "portal", userId: "member", accountId: accountId + "-other" });
       const record = (sessionId: string, provider: string, inputTokens: number, cacheReadTokens?: number) =>
         store.recordUsage({ sessionId, provider, model: "test", inputTokens, cacheReadTokens, outputTokens: 0 });
       await record(first.id, "cold", 20, 0);
@@ -109,10 +151,10 @@ for (const [engine, url] of [["SQLite", ":memory:"], ["Postgres", pgTestUrl]] as
       await record(first.id, "empty", 0, 0);
       await record(first.id, "expired", 300, 300);
       await db.db.updateTable("portal_cache_usage").set({ recorded_at: Date.now() / 1000 - 21601 })
-        .where("profile_name", "=", profile).where("provider", "=", "expired").execute();
-      expect((await store.portalCacheRates(profile)).toSorted((a, b) => a.provider.localeCompare(b.provider)))
+        .where("profile_name", "=", accountId).where("provider", "=", "expired").execute();
+      expect((await store.portalCacheRates(accountId)).toSorted((a, b) => a.provider.localeCompare(b.provider)))
         .toEqual([{ provider: "cold", rate: 0 }, { provider: "mixed", rate: 0.25 }]);
-      expect(await store.portalCacheRates(profile + "-other")).toEqual([{ provider: "mixed", rate: 1 }]);
+      expect(await store.portalCacheRates(accountId + "-other")).toEqual([{ provider: "mixed", rate: 1 }]);
     } finally {
       await db.close();
     }
@@ -168,7 +210,7 @@ describe("Fernet + SecretsVault", () => {
   });
 });
 
-describe("SkillsStore & Profiles", () => {
+describe("SkillsStore and environment", () => {
   test("discovers, views, and patches skills", () => {
     const home = makeTempDir("nako-skills-");
     const skills = new SkillsStore(home);
@@ -184,11 +226,7 @@ describe("SkillsStore & Profiles", () => {
     expect(skills.view("demo-skill").content).toContain("Updated");
   });
 
-  test("resolves multi-profile directories and parses .env files", () => {
-    const root = makeTempDir("nako-profiles-");
-    ensureProfileDirs(getProfileHome("default", root));
-    ensureProfileDirs(getProfileHome("personal", root));
-    expect(listProfiles(root)).toEqual(["default", "personal"]);
+  test("parses .env files", () => {
     expect(parseEnvFile('FOO="bar"\nexport BAZ=123\n# comment\n')).toEqual({
       FOO: "bar",
       BAZ: "123",

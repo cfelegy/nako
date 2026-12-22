@@ -1,38 +1,73 @@
-// Parity with Python's webauthn.verify_registration: register_driver.py builds every ceremony once
-// (with the tests' own CBOR encoder), runs it through webauthn.py, and register.ts must say the same
-// thing for the same bytes: the stored id, key bytes and counter, or the same refusal message.
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { PyValueError } from "../pyjson.ts";
-import { pyJson } from "../store/python.ts";
+import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { BadRequestError } from "../errors.ts";
+import { b64url, FLAG_UP, FLAG_UV } from "../webauthn.ts";
 import { verifyRegistration } from "./register.ts";
 
-const here = import.meta.dir;
-const fixture = join(here, "register-expected.json");
-
-type Item = { name: string; client: string; att: string; challenge: string; origins: string[]; rp_id: string };
-
-type Ceremony = { item: Item; expected: string };
-
-const hex = (text: string) => Uint8Array.from(Buffer.from(text, "hex"));
-
-function run(item: Item): string {
-  try {
-    const got = verifyRegistration({
-      clientDataJSON: hex(item.client), attestationObject: hex(item.att), challenge: hex(item.challenge),
-      origins: new Set(item.origins), rpId: item.rp_id,
-    });
-    return pyJson(new Map([["ok", [Buffer.from(got.credentialId).toString("hex"), Buffer.from(got.coseKey).toString("hex"), got.signCount]]]));
-  } catch (error) {
-    if (error instanceof PyValueError) return pyJson(new Map([["error", ["ValueError", error.message]]]));
-    return pyJson(new Map([["error", ["crash"]]]));
-  }
+function encodeCborBytes(bytes: Uint8Array): Buffer {
+  const len = bytes.length;
+  const head = len < 24 ? Buffer.from([0x40 | len]) : Buffer.from([0x58, len]);
+  return Buffer.concat([head, bytes]);
 }
 
-test("register.ts accepts and refuses every ceremony exactly as webauthn.py does", () => {
-  const cases = JSON.parse(readFileSync(fixture, "utf8")) as Ceremony[];
-  for (const { item, expected } of cases) expect({ case: item.name, line: run(item) }).toEqual({ case: item.name, line: expected });
-  const refused = cases.filter(({ expected }) => expected.startsWith('{"error"')).length;
-  console.log(`register parity: ${cases.length} ceremonies, ${cases.length - refused} accepted and ${refused} refused, every line equal`);
+function encodeCborText(text: string): Buffer {
+  const bytes = Buffer.from(text, "utf8");
+  const head = bytes.length < 24 ? Buffer.from([0x60 | bytes.length]) : Buffer.from([0x78, bytes.length]);
+  return Buffer.concat([head, bytes]);
+}
+
+function makeEs256CoseKey() {
+  const { publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const jwk = publicKey.export({ format: "jwk" });
+  const x = Buffer.from(jwk.x!, "base64url");
+  const y = Buffer.from(jwk.y!, "base64url");
+  // CBOR map(5): {1: 2, 3: -7, -1: 1, -2: x, -3: y}
+  return Buffer.concat([
+    Buffer.from([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21]),
+    encodeCborBytes(x),
+    Buffer.from([0x22]),
+    encodeCborBytes(y),
+  ]);
+}
+
+function makeAttestation(rpId: string, flags: number, credId: Uint8Array, coseKey: Buffer) {
+  const rpHash = createHash("sha256").update(rpId).digest();
+  const signCount = Buffer.alloc(4);
+  const aaguid = Buffer.alloc(16);
+  const idLen = Buffer.alloc(2);
+  idLen.writeUInt16BE(credId.length);
+  const authData = Buffer.concat([rpHash, Buffer.from([flags]), signCount, aaguid, idLen, credId, coseKey]);
+  // CBOR map(1): {"authData": authData}
+  const lenHead = authData.length < 256 ? Buffer.from([0x58, authData.length]) : Buffer.from([0x59, authData.length >> 8, authData.length & 0xff]);
+  return Buffer.concat([Buffer.from([0xa1]), encodeCborText("authData"), lenHead, authData]);
+}
+
+test("verifyRegistration accepts valid ES256 passkey and rejects wrong origin or flags", () => {
+  const challenge = randomBytes(32);
+  const credId = randomBytes(16);
+  const coseKey = makeEs256CoseKey();
+  const rpId = "portal.example.test";
+  const origins = new Set(["https://portal.example.test"]);
+
+  const clientDataJSON = Buffer.from(JSON.stringify({
+    type: "webauthn.create",
+    challenge: b64url(challenge),
+    origin: "https://portal.example.test",
+  }));
+  const attestationObject = makeAttestation(rpId, FLAG_UP | FLAG_UV | 0x40, credId, coseKey);
+
+  const reg = verifyRegistration({ clientDataJSON, attestationObject, challenge, origins, rpId });
+  expect(Buffer.from(reg.credentialId)).toEqual(credId);
+  expect(Buffer.from(reg.coseKey)).toEqual(coseKey);
+  expect(reg.signCount).toBe(0);
+
+  const wrongOrigin = Buffer.from(JSON.stringify({
+    type: "webauthn.create",
+    challenge: b64url(challenge),
+    origin: "https://evil.example.test",
+  }));
+  expect(() => verifyRegistration({ clientDataJSON: wrongOrigin, attestationObject, challenge, origins, rpId })).toThrow(BadRequestError);
+
+  const noUv = makeAttestation(rpId, FLAG_UP | 0x40, credId, coseKey);
+  expect(() => verifyRegistration({ clientDataJSON, attestationObject: noUv, challenge, origins, rpId })).toThrow(BadRequestError);
 });

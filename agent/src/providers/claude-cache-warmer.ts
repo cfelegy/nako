@@ -1,9 +1,8 @@
 /**
- * Hermes's prompt cache lifecycle for Claude subscription chats. Shortly before a chat's cache entry
- * expires, its last request is sent again with a one-token reply cap: one cache read keeps the whole
- * prefix for another lifetime. A chat someone types into gets a few of these per idle stretch; a tool
- * that runs long gets as many as cost less together than the rewrite they prevent. When an idle
- * chat's keep-alives run out, or one finds the entry already gone, the chat reaches its cache edge.
+ * Keep a Claude subscription chat's prompt cached by replaying its last request shortly before
+ * expiry with a one-token reply cap. Idle chats get a fixed budget; during a long tool call,
+ * keep reading only while the reads cost less than rewriting the prefix. An idle chat reaches
+ * its cache edge when the budget runs out or a read misses.
  */
 import type { CompletionRequest, UsageStats } from "./types.ts";
 

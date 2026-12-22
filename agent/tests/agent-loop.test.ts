@@ -5,7 +5,7 @@ import { type AppDatabase, openDatabase } from "../src/db/database.ts";
 import { SessionStore } from "../src/db/sessions.ts";
 import { toAnthropicMessages } from "../src/providers/anthropic.ts";
 import { PromptByteLimitError, ProviderHttpError } from "../src/providers/http.ts";
-import { OpenAIChatClient } from "../src/providers/openai.ts";
+import { OpenAIChatClient, OpenAIResponsesClient } from "../src/providers/openai.ts";
 import type { ModelRoute } from "../src/providers/registry.ts";
 import type { CompletionRequest, ProviderClient, StreamEvent, ToolCall } from "../src/providers/types.ts";
 
@@ -52,7 +52,7 @@ const text = (t: string): StreamEvent => ({ type: "text-delta", text: t });
 const done = (reason = "stop"): StreamEvent => ({ type: "done", finishReason: reason });
 
 const route = (client: ProviderClient, provider = "scripted", model = "m-1"): ModelRoute => ({ provider, model, client });
-const toolContext = { profileName: "default", profileHome: "/tmp/nako-test", cwd: "/tmp" };
+const toolContext = { accountId: "default", rootHome: "/tmp/nako-test", cwd: "/tmp" };
 
 function tools(impl: Record<string, (args: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>>): ToolExecutor {
   return {
@@ -63,6 +63,31 @@ function tools(impl: Record<string, (args: Record<string, unknown>, signal?: Abo
     },
   };
 }
+
+test("a silent listener still answers a queued follow-up without saving an empty reply", async () => {
+  const { store, sessionId } = await freshStore();
+  await store.appendMessage({ sessionId, role: "user", content: "Open settings" });
+  const steering = new SteeringQueue();
+  const model = new ScriptedModel([
+    async function* () {
+      steering.push("Which theme is selected?");
+      yield done();
+    },
+    [text("Mint"), done()],
+  ]);
+  const result = await runAgentTurn({ store, sessionId, toolContext, systemPrompt: "", routes: [route(model)], steering, allowSilent: true });
+  expect(result.text).toBe("Mint");
+  expect((await store.getMessages(sessionId)).map(m => m.content)).toEqual(["Open settings", "Which theme is selected?", "Mint"]);
+});
+
+test("ordinary chats reject empty replies and even silent listeners reject incomplete streams", async () => {
+  const { store, sessionId } = await freshStore();
+  for (const [allowSilent, reply] of [[false, [done()]], [true, []], [true, [done("length")]]] as const) {
+    const model = new ScriptedModel([[...reply]]);
+    const result = await runAgentTurn({ store, sessionId, toolContext, systemPrompt: "", routes: [route(model)], allowSilent });
+    expect(result.error).toContain("no answer or tool call");
+  }
+});
 
 test("replays signed thinking identically in tool rounds and later user turns", async () => {
   const { store, sessionId } = await freshStore();
@@ -97,12 +122,56 @@ test("replays a migrated tool call alongside a Bun call with inputs and result I
   const history = model.requests[0]!.messages;
   expect(estimateTokens(history)).toBeGreaterThan(0);
   expect(history[1]?.toolCalls?.[1]?.signature).toBe("retain-me");
-  const wire = toAnthropicMessages(history, false).messages;
+  const wire = toAnthropicMessages(history).messages;
   expect(wire[1]?.content).toEqual([
     { type: "tool_use", id: "old", name: "read_file", input: { path: "a" } },
     { type: "tool_use", id: "new", name: "read_file", input: { path: "b" } },
   ]);
   expect(wire[2]?.content.slice(0, 2).map(block => block.tool_use_id)).toEqual(["old", "new"]);
+});
+
+test("a message saved between a tool call and its result, or a call with no result, still sends a valid history", async () => {
+  const { store, sessionId } = await freshStore();
+  await store.appendMessage({ sessionId, role: "user", content: "Check it" });
+  await store.appendMessage({ sessionId, role: "assistant", content: "", toolCalls: JSON.stringify([{ id: "late", name: "terminal", arguments: {} }]) });
+  // Another Nako saved a background-job notice before this call's result landed.
+  await store.appendMessage({ sessionId, role: "user", content: "[Background process proc_1 exited with code 0 after 9s. This is not a message from the user.]", sender: { type: "process", id: "proc_1" } });
+  await store.appendMessage({ sessionId, role: "tool", toolCallId: "late", toolName: "terminal", content: "late result" });
+  await store.appendMessage({ sessionId, role: "assistant", content: "", toolCalls: JSON.stringify([{ id: "lost", name: "terminal", arguments: {} }]) });
+  const model = new ScriptedModel([[text("Done"), done()]]);
+  await runAgentTurn({ store, sessionId, routes: [route(model)], systemPrompt: "sys", userMessage: "continue?", toolContext });
+  const wire = toAnthropicMessages(model.requests[0]!.messages).messages;
+  const summary = wire.map(m => `${m.role}: ${m.content.map(b => b.type === "text" ? b.text : `${b.type} ${b.id ?? b.tool_use_id}`).join(" | ")}`);
+  expect(summary).toEqual([
+    "user: Check it",
+    "assistant: tool_use late",
+    "user: tool_result late | [Background process proc_1 exited with code 0 after 9s. This is not a message from the user.]",
+    "assistant: tool_use lost",
+    "user: tool_result lost | continue?",
+  ]);
+  expect(wire[4]!.content[0]).toMatchObject({ content: "[No result was saved for this call.]" });
+});
+
+test("a job report posted into the chat while a tool runs doesn't end the turn", async () => {
+  const { store, sessionId } = await freshStore();
+  const model = new ScriptedModel([
+    [{ type: "reasoning-delta", text: "Thought." }, { type: "reasoning-signature", signature: "signed" }, call("run", "slow"), done("tool_use")],
+    [text("Done"), done()],
+  ]);
+  const executor = tools({
+    slow: async () => {
+      // A scheduled job delivers its report into this chat mid-call.
+      await store.appendMessage({ sessionId, role: "assistant", content: "finished 2 ramp charges" });
+      return { ok: true };
+    },
+  });
+  const result = await runAgentTurn({ store, sessionId, routes: [route(model)], systemPrompt: "sys", userMessage: "go", executor, toolContext });
+  expect(result).toMatchObject({ status: "completed", text: "Done" });
+  const wire = toAnthropicMessages(model.requests[1]!.messages).messages;
+  expect(wire.at(-1)).toMatchObject({ role: "user", content: [{ type: "tool_result", tool_use_id: "run" }] });
+  // With thinking on, the message holding the call must still open with its thinking block.
+  expect(wire.at(-2)?.content.map(block => block.type)).toEqual(["thinking", "text", "tool_use"]);
+  expect(JSON.stringify(wire)).toContain("finished 2 ramp charges");
 });
 
 describe("runAgentTurn: tools, steering, cancellation", () => {
@@ -252,6 +321,37 @@ describe("runAgentTurn: tools, steering, cancellation", () => {
 
 });
 
+const frame = (data: object) => `data: ${JSON.stringify(data)}\n\n`;
+
+test("a Codex reset while thinking retries the reply without repeating a finished tool", async () => {
+  const { store, sessionId } = await freshStore();
+  const completed = frame({ type: "response.completed" });
+  const requests: RequestInit["body"][] = [];
+  let writes = 0;
+  const client = new OpenAIResponsesClient({
+    codex: true,
+    credentials: { get: async () => ({ kind: "api-key", apiKey: "k", source: "test" }) },
+    fetch: async (_, init) => {
+      requests.push(init?.body);
+      if (requests.length === 1) return new Response(frame({ type: "response.output_item.done",
+        item: { type: "function_call", call_id: "one", name: "save", arguments: "{}" } }) + completed);
+      if (requests.length === 2) return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(frame({ type: "response.reasoning_summary_text.delta", delta: "abandoned" })));
+        },
+        pull() { throw new TypeError("ECONNRESET: The socket connection was closed unexpectedly"); },
+      }, { highWaterMark: 0 }));
+      return new Response(frame({ type: "response.output_text.delta", delta: "Saved." }) + completed);
+    },
+  });
+  const result = await runAgentTurn({ store, sessionId, routes: [route(client, client.id)], systemPrompt: "sys",
+    userMessage: "Save it", toolContext, executor: tools({ save: async () => ++writes }) });
+  expect(result).toMatchObject({ status: "completed", text: "Saved." });
+  expect(requests[2]).toEqual(requests[1]);
+  expect(writes).toBe(1);
+  expect((await store.getMessages(sessionId)).at(-1)?.reasoning).toBeNull();
+});
+
 describe("runAgentTurn: fallback, compaction, guardrails", () => {
   test("falls back past a 5xx and a 429 to the next route and records usage there", async () => {
     const { store, sessionId } = await freshStore();
@@ -368,7 +468,7 @@ describe("runAgentTurn: fallback, compaction, guardrails", () => {
     expect(again.compacted).toBe(false);
   });
 
-  test("reports structured tool failures, historical errors and turn failures only to their profile", async () => {
+  test("reports structured tool failures, historical errors and turn failures only to their account", async () => {
     const { store, sessionId } = await freshStore();
     const model = new ScriptedModel([[call("x", "read_file"), done("tool_use")], [done("stop")]]);
     const states: boolean[] = [];
@@ -389,7 +489,7 @@ describe("runAgentTurn: fallback, compaction, guardrails", () => {
     await store.appendMessage({ sessionId, role: "tool", toolName: "agy_execute", toolCallId: "ag1", finishReason: "tool_error", content: JSON.stringify({ output: "" }) });
     await store.appendMessage({ sessionId, role: "tool", toolName: "execute_code", content: JSON.stringify({ error: null }) });
     await store.appendMessage({ sessionId, role: "tool", toolName: "tool_call", content: JSON.stringify({ results: [{ error: "nested error" }] }) });
-    const other = await store.createSession({ source: "portal", profileName: "personal" });
+    const other = await store.createSession({ source: "portal", accountId: "personal", userId: "member" });
     await store.appendMessage({ sessionId: other.id, role: "assistant", finishReason: "failure", content: "private failure" });
     for (let i = 0; i < 50; i++) await store.appendMessage({ sessionId, role: "assistant", finishReason: "failure", content: "provider failed" });
     const first = await store.agentErrors("default");
@@ -445,6 +545,18 @@ describe("runAgentTurn: fallback, compaction, guardrails", () => {
   });
 });
 
+test("a round measured at half of a 1M model's window is followed by the full history, not a summary", async () => {
+  const { store, sessionId } = await freshStore();
+  for (let i = 0; i < 6; i++) await store.appendMessage({ sessionId, role: i % 2 ? "assistant" : "user", content: `earlier ${i}` });
+  const model = new ScriptedModel([[usage(500_000, 5), call("a", "search_files"), done("tool_use")], [text("Answered"), done()]]);
+
+  const result = await runAgentTurn({ store, sessionId, routes: [route(model, "scripted", "claude-opus-5-5")], toolContext, systemPrompt: "sys",
+    userMessage: "find it", executor: tools({ search_files: async () => "match" }) });
+
+  expect(result.text).toBe("Answered");
+  expect(model.requests[1]!.messages[0]).toEqual({ role: "user", content: "earlier 0" });
+});
+
 describe("context overflow recovery", () => {
   test("compacts a single user's oversized tool round before sending either provider request", async () => {
     const { store, sessionId } = await freshStore();
@@ -477,6 +589,22 @@ describe("context overflow recovery", () => {
     expect(retry.messages.at(-1)).toEqual({ role: "user", content: "What changed after the dry run?" });
     expect(retry.systemPrompt).toBe("system instructions");
     expect(retry.messages[0]?.content).toContain("Earlier task summarized");
+  });
+
+  test("a turn that fell back stays on the model that answered and is not compacted to the first model's limit", async () => {
+    const { store, sessionId } = await freshStore();
+    const down = new ProviderHttpError("antigravity", 500, "Authentication required");
+    // The first model is down, and refuses any prompt over its own small limit before it is even sent.
+    const primary = new ScriptedModel(Array.from({ length: 40 }, () => (req: CompletionRequest) => {
+      const bytes = req.messages.reduce((n, m) => n + String(m.content).length, 0);
+      throw bytes > 180_000 ? new PromptByteLimitError("antigravity", 180_000, bytes) : down;
+    }));
+    const fallback = new ScriptedModel([...["a", "b", "c", "d", "e", "f"].map(id => [call(id, "search_files"), done("tool_use")]), [text("Answered"), done()]]);
+    const result = await runAgentTurn({ store, sessionId, routes: [route(primary, "antigravity"), route(fallback)], toolContext, systemPrompt: "sys",
+      userMessage: "find it", executor: tools({ search_files: async () => "x".repeat(40_000) }) });
+    expect(result.text).toBe("Answered");
+    expect(fallback.requests.at(-1)!.messages.map(m => m.role)).toEqual(["user", ...Array.from({ length: 6 }, () => ["assistant", "tool"] as const).flat()]);
+    expect(primary.requests).toHaveLength(1);
   });
 
   test("retries a provider context rejection once with smaller history and never reruns a completed tool", async () => {
@@ -524,7 +652,7 @@ test("sends an image tool result back to the model as an image, not as its base6
   expect(result.status).toBe("completed");
   const history = model.requests[1]!.messages;
   expect(estimateTokens(history)).toBeLessThan(1_000);
-  const wire = toAnthropicMessages(history, false).messages;
+  const wire = toAnthropicMessages(history).messages;
   expect(wire.at(-1)?.content).toEqual([{ type: "tool_result", tool_use_id: "v", content: [
     { type: "text", text: "source: cat.png" },
     { type: "image", source: { type: "base64", media_type: "image/png", data: base64 } },

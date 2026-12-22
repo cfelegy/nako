@@ -1,0 +1,24 @@
+[package]
+name = "nako-client-audio"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+nako-client-model = { path = "../model" }
+base64.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+cpal.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rune.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys.workspace = true

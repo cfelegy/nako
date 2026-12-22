@@ -31,7 +31,7 @@ function writeJson(path: string, value: unknown): void {
 }
 
 /**
- * The files for one server under `<profileHome>/mcp-tokens/`:
+ * The files for one server under `<rootHome>/mcp-tokens/`:
  * `<name>.json` tokens, `<name>.client.json` registered client, `<name>.meta.json` auth-server metadata.
  */
 export class McpTokenStore {

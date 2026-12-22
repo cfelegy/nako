@@ -62,6 +62,7 @@ export class McpConnection {
   #client: Client | null = null;
   #oauth: FileOAuthProvider | null = null;
   #stderr = "";
+  #headers: Record<string, string> = {};
 
   constructor(name: string, config: McpServerConfig, options: { tokenDir: string; env?: Record<string, string | undefined>; fetch?: FetchLike }) {
     this.name = name;
@@ -104,6 +105,7 @@ export class McpConnection {
       return transport;
     }
     const headers = interpolateRecord(this.config.headers, this.#env);
+    this.#headers = headers;
     let authProvider: FileOAuthProvider | undefined;
     if (wantsOAuth(this.config, this.tokens)) {
       await refreshIfNeeded(this.tokens, this.#fetch);
@@ -143,6 +145,12 @@ export class McpConnection {
       if (this.#client === client) this.#client = null;
     };
     this.#client = client;
+  }
+
+  /** True when `env` now fills this server's headers differently (a renewed token in .env). */
+  headersChanged(env: Record<string, string | undefined>): boolean {
+    const now = interpolateRecord(this.config.headers, env);
+    return Object.keys({ ...now, ...this.#headers }).some((k) => now[k] !== this.#headers[k]);
   }
 
   async listTools(): Promise<McpToolInfo[]> {

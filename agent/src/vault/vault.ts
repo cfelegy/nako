@@ -17,6 +17,7 @@ export const SecretMetaSchema = z.object({
 });
 
 export type SecretMeta = z.infer<typeof SecretMetaSchema>;
+type PutOptions = { note?: string; origin?: "you" | "agent" };
 
 export function checkSecretName(name: string): string {
   const trimmed = name.trim();
@@ -37,8 +38,8 @@ export class SecretsVault {
   readonly #fernet: Fernet;
   readonly #db: Database;
 
-  constructor(profileHome: string) {
-    this.dir = join(profileHome, "agent-secrets");
+  constructor(rootHome: string) {
+    this.dir = join(rootHome, "agent-secrets");
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     chmodSync(this.dir, 0o700);
     this.dbPath = join(this.dir, "vault.db");
@@ -112,7 +113,9 @@ export class SecretsVault {
     }));
   }
 
-  put(name: string, value: string, options?: { note?: string; origin?: "you" | "agent" }): SecretMeta {
+  put(name: string, value: string, options: PutOptions & { createOnly: true }): SecretMeta | null;
+  put(name: string, value: string, options?: PutOptions): SecretMeta;
+  put(name: string, value: string, options?: PutOptions & { createOnly?: true }): SecretMeta | null {
     const valid = checkSecretName(name);
     if (!value) {
       throw new Error("The secret is empty");
@@ -123,7 +126,7 @@ export class SecretsVault {
     const origin = options?.origin ?? "you";
     const now = Date.now() / 1000;
     const encrypted = this.#fernet.encrypt(value);
-    const existing = this.about(valid);
+    const existing = options?.createOnly ? null : this.about(valid);
     const note =
       options?.note === undefined
         ? (existing?.note ?? "")
@@ -134,9 +137,11 @@ export class SecretsVault {
         .query("UPDATE secrets SET value = ?, note = ?, origin = ?, updated_at = ? WHERE name = ?")
         .run(encrypted, note, origin, now, valid);
     } else {
-      this.#db
-        .query("INSERT INTO secrets (name, value, note, origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+      const conflict = options?.createOnly ? " ON CONFLICT(name) DO NOTHING" : "";
+      const result = this.#db
+        .query(`INSERT INTO secrets (name, value, note, origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)${conflict}`)
         .run(valid, encrypted, note, origin, now, now);
+      if (result.changes === 0) return null;
     }
     this.#touchRevision();
     return this.about(valid)!;
@@ -157,6 +162,16 @@ export class SecretsVault {
     for (const { name, value } of this.allValues()) {
       if (value.length >= 6 && out.includes(value)) {
         out = out.replaceAll(value, `[REDACTED:${name}]`);
+      }
+      if (name.startsWith("PASSKEY_") && value.includes('"nako_passkey"')) {
+        try {
+          const parsed = z.object({ privateKey: z.string().min(6) }).safeParse(JSON.parse(value));
+          if (parsed.success && out.includes(parsed.data.privateKey)) {
+            out = out.replaceAll(parsed.data.privateKey, `[REDACTED:${name}]`);
+          }
+        } catch {
+          /* ignore malformed entry */
+        }
       }
     }
     return out;

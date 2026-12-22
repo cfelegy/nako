@@ -3,7 +3,7 @@
  * and the Responses API (OpenAI, and the ChatGPT-subscription Codex backend).
  */
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import { APICallError, InvalidResponseDataError, type LanguageModelV4Prompt, type LanguageModelV4StreamPart } from "@ai-sdk/provider";
+import { providerError, sdkOptions, streamEvents } from "./ai-sdk.ts";
 import type { CredentialSource } from "./anthropic.ts";
 import type { Credential } from "./auth.ts";
 import { type FetchLike, ProviderHttpError, messageText, parseJsonObject, postJson, readSse } from "./http.ts";
@@ -30,7 +30,19 @@ function bearer(cred: Credential): string {
   throw new Error("OpenAI-protocol providers need an API key or OAuth token");
 }
 
-async function openWithRefresh(
+export function responsesHeaders(cred: Credential, codex: boolean, sessionId?: string): Record<string, string> {
+  const headers: Record<string, string> = { authorization: `Bearer ${bearer(cred)}` };
+  if (codex) {
+    headers.originator = "nako-agent";
+    // The Codex backend keeps a chat's prompt cache on the server this header picks.
+    if (sessionId) headers.session_id = sessionId;
+    headers["user-agent"] = "nako-bun";
+    if (cred.kind === "oauth" && cred.accountId) headers["ChatGPT-Account-ID"] = cred.accountId;
+  }
+  return headers;
+}
+
+export async function openWithRefresh(
   fetchImpl: FetchLike,
   id: string,
   url: string,
@@ -50,82 +62,6 @@ async function openWithRefresh(
       }
       throw error;
     }
-  }
-}
-
-/** Our history as the AI SDK prompt; reasoning is not replayed, as before. */
-function toPrompt(systemPrompt: string | undefined, messages: ChatMessage[]): LanguageModelV4Prompt {
-  const out: LanguageModelV4Prompt = systemPrompt ? [{ role: "system", content: systemPrompt }] : [];
-  for (const msg of messages) {
-    if (msg.role === "system") {
-      out.push({ role: "system", content: messageText(msg.content) });
-    } else if (msg.role === "tool") {
-      const output = { type: "text" as const, value: messageText(msg.content) };
-      out.push({ role: "tool", content: [{ type: "tool-result", toolCallId: msg.toolCallId ?? "", toolName: msg.toolName ?? "", output }] });
-    } else if (msg.role === "assistant") {
-      const text = messageText(msg.content);
-      out.push({
-        role: "assistant",
-        content: [
-          ...(text ? [{ type: "text" as const, text }] : []),
-          ...(msg.toolCalls ?? []).map((c) => ({ type: "tool-call" as const, toolCallId: c.id, toolName: c.name, input: c.arguments })),
-        ],
-      });
-    } else {
-      const parts = typeof msg.content === "string" ? [{ type: "text" as const, text: msg.content }] : msg.content;
-      out.push({
-        role: "user",
-        content: parts.map((part) =>
-          part.type === "text" ? part : { type: "file" as const, mediaType: part.mimeType, data: { type: "data" as const, data: part.base64 } },
-        ),
-      });
-    }
-  }
-  return out;
-}
-
-/** AI SDK errors as ours, so fallback, retry and context-overflow checks keep working. */
-function providerError(provider: string, error: unknown): unknown {
-  if (APICallError.isInstance(error)) {
-    if (error.statusCode === undefined) return new TypeError(error.message);
-    const retry = Number(error.responseHeaders?.["retry-after"]);
-    return new ProviderHttpError(provider, error.statusCode, error.responseBody ?? error.message, Number.isFinite(retry) ? retry : null);
-  }
-  if (error && typeof error === "object" && !(error instanceof Error) && "message" in error) {
-    const err = error as Json;
-    return new ProviderHttpError(provider, Number(err.code) || 500, String(err.message));
-  }
-  return error;
-}
-
-/** One AI SDK stream part as our stream events. */
-function streamEvents(part: LanguageModelV4StreamPart): StreamEvent[] {
-  switch (part.type) {
-    case "text-delta":
-      return part.delta ? [{ type: "text-delta", text: part.delta }] : [];
-    case "reasoning-delta":
-      return part.delta ? [{ type: "reasoning-delta", text: part.delta }] : [];
-    case "tool-call":
-      return [{ type: "tool-call", call: { id: part.toolCallId, name: part.toolName, arguments: parseJsonObject(part.input) } }];
-    case "error":
-      // A stream that just stops without a finish reason still finished, as it always has here.
-      if (InvalidResponseDataError.isInstance(part.error)) return [];
-      throw part.error;
-    case "finish": {
-      const raw = part.usage.raw as Json | undefined;
-      const done: StreamEvent = { type: "done", finishReason: part.finishReason.raw ?? "stop" };
-      if (!raw) return [done];
-      const cached = (raw.prompt_tokens_details as Json | undefined)?.cached_tokens !== undefined;
-      const usage: UsageStats = {
-        inputTokens: part.usage.inputTokens.total ?? 0,
-        outputTokens: part.usage.outputTokens.total ?? 0,
-        cacheReadTokens: cached ? part.usage.inputTokens.cacheRead : undefined,
-        reasoningTokens: part.usage.outputTokens.reasoning ?? 0,
-      };
-      return [{ type: "usage", usage }, done];
-    }
-    default:
-      return [];
   }
 }
 
@@ -155,12 +91,10 @@ export class OpenAIChatClient implements ProviderClient {
       includeUsage: true,
     }).chatModel(req.model);
     return model.doStream({
-      prompt: toPrompt(req.systemPrompt, req.messages),
-      tools: req.tools?.map((t) => ({ type: "function" as const, name: t.name, description: t.description, inputSchema: t.inputSchema })),
-      maxOutputTokens: req.maxTokens,
-      temperature: req.temperature,
-      providerOptions: req.reasoningEffort ? { openaiCompatible: { reasoningEffort: req.reasoningEffort } } : undefined,
-      abortSignal: req.signal,
+      ...sdkOptions(req, "chat"),
+      providerOptions: !req.reasoningEffort ? undefined : this.id === "openrouter"
+        ? { openrouter: { reasoning: { effort: req.reasoningEffort } } }
+        : { openaiCompatible: { reasoningEffort: req.reasoningEffort } },
     });
   }
 
@@ -181,12 +115,7 @@ export class OpenAIChatClient implements ProviderClient {
   }
 
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
-    const opened = await this.#connect(req);
-    try {
-      for await (const part of opened.stream as unknown as AsyncIterable<LanguageModelV4StreamPart>) yield* streamEvents(part);
-    } catch (error) {
-      throw providerError(this.id, error);
-    }
+    yield* streamEvents(this.id, this.#connect(req), "chat");
   }
 }
 
@@ -200,14 +129,15 @@ export function toResponsesInput(messages: ChatMessage[]): { instructions: strin
   for (const msg of messages) {
     if (msg.role === "system") {
       instructions.push(messageText(msg.content));
-    } else if (msg.role === "user") {
+    } else if (msg.role === "user" || (msg.role === "tool" && (msg.toolName === "skydive_control" || msg.toolName === "machine_desktop") && Array.isArray(msg.content))) {
       const parts =
         typeof msg.content === "string"
           ? [{ type: "input_text", text: msg.content }]
           : msg.content.map((p) =>
               p.type === "text" ? { type: "input_text", text: p.text } : { type: "input_image", image_url: `data:${p.mimeType};base64,${p.base64}` },
             );
-      input.push({ role: "user", content: parts });
+      if (msg.role === "tool") input.push({ type: "function_call_output", call_id: msg.toolCallId ?? "", output: parts });
+      else input.push({ role: "user", content: parts });
     } else if (msg.role === "assistant") {
       const text = messageText(msg.content);
       if (text) input.push({ role: "assistant", content: [{ type: "output_text", text }] });
@@ -226,6 +156,8 @@ export type OpenAIResponsesOptions = OpenAIClientOptions & {
   codex?: boolean;
 };
 
+const CODEX_IDLE_MINUTES = 4;
+
 export class OpenAIResponsesClient implements ProviderClient {
   readonly id: string;
   readonly #baseUrl: string;
@@ -243,31 +175,24 @@ export class OpenAIResponsesClient implements ProviderClient {
     this.#headers = options.headers ?? {};
   }
 
-  #headersFor(cred: Credential, sessionId: string | undefined): Record<string, string> {
-    const headers: Record<string, string> = { authorization: `Bearer ${bearer(cred)}`, accept: "text/event-stream" };
-    if (this.#codex) {
-      headers.originator = "nako-agent";
-      // The Codex backend keeps a chat's prompt cache on the server this header picks.
-      if (sessionId) headers.session_id = sessionId;
-      headers["user-agent"] = "nako-bun";
-      if (cred.kind === "oauth" && cred.accountId) headers["ChatGPT-Account-ID"] = cred.accountId;
-    }
-    return { ...headers, ...this.#headers };
-  }
-
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
     const converted = toResponsesInput(req.messages);
-    const instructions = [req.systemPrompt ?? "", ...converted.instructions].filter(Boolean).join("\n\n");
+    const instructions = [req.systemPrompt, ...converted.instructions].filter(Boolean).join("\n\n");
+    // Codex caches the input prefix, but not the top-level instructions.
+    if (this.#codex && instructions) {
+      converted.input.unshift({ role: "developer", content: [{ type: "input_text", text: instructions }] });
+    }
     const body: Json = {
       model: req.model,
       stream: true,
       store: false,
-      instructions,
+      instructions: this.#codex ? "" : instructions,
       input: converted.input,
     };
     if (req.sessionId) body.prompt_cache_key = req.sessionId;
     if (req.tools?.length) {
-      body.tools = req.tools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.inputSchema }));
+      // Responses defaults `strict` to true, which forces models to populate every optional parameter.
+      body.tools = req.tools.map((t) => ({ type: "function", name: t.name, description: t.description, parameters: t.inputSchema, strict: false }));
       body.tool_choice = "auto";
       body.parallel_tool_calls = true;
     }
@@ -276,11 +201,45 @@ export class OpenAIResponsesClient implements ProviderClient {
     if (req.maxTokens !== undefined && !this.#codex) body.max_output_tokens = req.maxTokens;
     if (req.temperature !== undefined) body.temperature = req.temperature;
 
-    const res = await openWithRefresh(this.#fetch, this.id, `${this.#baseUrl}/responses`, this.#credentials, (c) => this.#headersFor(c, req.sessionId), body, req.signal);
+    if (!this.#codex) return yield* this.#responses(req, body);
+
+    // Keep leading reasoning local so a disconnect can retry without replaying a partial reply.
+    const idle = new AbortController();
+    const signal = req.signal ? AbortSignal.any([req.signal, idle.signal]) : idle.signal;
+    const timer = setTimeout(() => {
+      idle.abort(new TypeError(`Codex stalled for ${CODEX_IDLE_MINUTES} minutes before answering`));
+    }, CODEX_IDLE_MINUTES * 60_000);
+    let pending: StreamEvent[] | undefined = [];
+    const onProgress = () => { if (pending) timer.refresh(); };
+    try {
+      for await (const event of this.#responses({ ...req, signal }, body, onProgress)) {
+        if (pending) {
+          if (event.type === "reasoning-delta") {
+            pending.push(event);
+            continue;
+          }
+          clearTimeout(timer);
+          yield* pending;
+          pending = undefined;
+        }
+        yield event;
+      }
+    } catch (error) {
+      throw signal.aborted ? signal.reason : error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async *#responses(req: CompletionRequest, body: Json, onProgress?: () => void): AsyncGenerator<StreamEvent> {
+    const res = await openWithRefresh(this.#fetch, this.id, `${this.#baseUrl}/responses`, this.#credentials, (c) => ({
+      ...responsesHeaders(c, this.#codex, req.sessionId), accept: "text/event-stream", ...this.#headers,
+    }), body, req.signal);
 
     const decoder = new ResponsesStreamDecoder(this.id);
     for await (const sse of readSse(res.body)) {
       if (sse.data === "[DONE]") break;
+      onProgress?.();
       yield* decoder.handle(sse.data, sse.event);
     }
     yield* decoder.finish();
@@ -297,7 +256,7 @@ class ResponsesStreamDecoder {
   readonly #pending = new Map<string, { callId: string; name: string; args: string }>();
   readonly #emitted = new Set<string>();
   #usage: UsageStats | null = null;
-  #finishReason = "stop";
+  #finishReason = "";
 
   constructor(provider: string) {
     this.#provider = provider;
@@ -364,6 +323,7 @@ class ResponsesStreamDecoder {
   #completed(type: string, response: Json): StreamEvent[] {
     const out = this.#callEvents((response.output as Json[] | undefined) ?? []);
     if (type === "response.incomplete") this.#finishReason = "length";
+    else this.#finishReason ||= "stop";
     const u = (response.usage ?? {}) as Json;
     const inDetails = (u.input_tokens_details ?? {}) as Json;
     const outDetails = (u.output_tokens_details ?? {}) as Json;

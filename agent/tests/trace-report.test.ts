@@ -7,7 +7,7 @@ import { waitingOn } from "../src/tools/waiting.ts";
 
 function turn(id: number, at: number, durationMs: number, extra: Partial<TurnTraceRow> = {}): TurnTraceRow {
   return {
-    id, session_id: "s1", profile: "default", source: "portal", started_by: "message", started_at: at, duration_ms: durationMs,
+    id, session_id: "s1", account_id: "default", source: "portal", started_by: "message", started_at: at, duration_ms: durationMs,
     outcome: "success", status: "completed", provider: "claude-subscription", model: "opus", rounds: 1, history_messages: 1,
     input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, max_loop_lag_ms: 0, version: null, error: null, ...extra,
   };

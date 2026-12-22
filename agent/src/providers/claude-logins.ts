@@ -5,15 +5,15 @@ import type { AppConfig } from "../config/index.ts";
 
 type Settings = { accounts?: Array<{ config_dir?: string; enabled?: boolean }> };
 
-function identity(dir: string): string {
+export function claudeAccountId(dir: string): string | undefined {
   try {
     const account = JSON.parse(readFileSync(join(dir, ".claude.json"), "utf8")).oauthAccount;
     if (account?.accountUuid) return JSON.stringify([account.accountUuid, account.organizationUuid]);
   } catch { /* A credential-only directory has no identity metadata. */ }
-  return dir;
+  return undefined;
 }
 
-/** Prefer profile-owned copies of migrated logins, including when the machine login is the same account. */
+/** Prefer Nako-owned copies of migrated logins, including when the machine login is the same account. */
 export function claudeDirectories(home: string, config: AppConfig): string[] {
   const root = join(home, "claude-logins");
   const local = existsSync(root) ? readdirSync(root, { withFileTypes: true })
@@ -34,7 +34,7 @@ export function claudeDirectories(home: string, config: AppConfig): string[] {
   const seen = new Set<string>();
   return [...dirs].filter(dir => {
     if (disabled.has(dir) || !existsSync(join(dir, ".credentials.json"))) return false;
-    const key = identity(dir);
+    const key = claudeAccountId(dir) ?? dir;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;

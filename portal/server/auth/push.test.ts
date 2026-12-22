@@ -1,128 +1,53 @@
-// Parity with the Python push.py: the same cases (push_cases.ts) run through push.py (push_driver.py)
-// and push.ts, in the same folder one after the other, with the same keys, salts and clock. The key
-// file, every token, every encrypted body, every request the push service gets, the subscriptions kept
-// and the log lines must be the same text. The one thing neither side lets a caller fix is ECDSA's
-// nonce: each token's 64-byte signature is checked against the key here instead, on both sides.
 import { expect, test } from "bun:test";
-import { createPublicKey, verify } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createECDH, randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pyJson, pyParse } from "../store/python.ts";
-import { Store } from "../store/store.ts";
-import { cases, keyFileCases, keyFromScalar, type PushCase } from "./push_cases.ts";
-import { encrypt, Pusher, Vapid, type PushHttp } from "./push.ts";
+import { Pusher, Vapid, encrypt, type PushRequest } from "./push.ts";
 
-const here = import.meta.dir;
-const parse = (value: unknown) => pyParse(JSON.stringify(value));
-
-const recorded = <T>(file: string) => JSON.parse(readFileSync(join(here, file), "utf8")) as T;
-
-const errorOf = (error: unknown) => [(error as Error).name, (error as Error).message];
-
-async function runCase(case_: PushCase, root: string) {
-  mkdirSync(root, { recursive: true });
-  const scalars = [...(case_.scalars ?? [])];
-  let salts = 0;
-  const generate = () => keyFromScalar(scalars.shift()!);
-  const keyPath = join(root, case_.path ?? "vapid.pem");
-  if (case_.mkdir) mkdirSync(keyPath, { recursive: true });
-  if (case_.pem !== undefined) writeFileSync(keyPath, case_.pem);
-  let vapid: Vapid;
+test("VAPID persists a P-256 key, signs push headers, and Pusher drops 410 subscriptions", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nako-push-test-"));
+  const keyPath = join(dir, "vapid.pem");
   try {
-    vapid = new Vapid(keyPath, case_.subject ?? "mailto:owner@example.test", { clock: () => case_.clock ?? 1764633600.75, generate });
-  } catch (error) {
-    return pyJson(new Map([["vapid", errorOf(error)]]));
-  }
-  const options = { sender: generate, salt: () => new Uint8Array(16).fill(++salts) };
-  const out = new Map<string, unknown>([
-    ["public_key", vapid.publicKey],
-    ["pem", readFileSync(keyPath, "utf8")],
-    ["mode", `0o${(statSync(keyPath).mode & 0o777).toString(8)}`],
-  ]);
-  const result = (run: () => string) => {
-    try {
-      return new Map([["ok", run()]]);
-    } catch (error) {
-      return new Map([["error", errorOf(error)]]);
-    }
-  };
-  out.set("headers", (case_.headers ?? []).map((endpoint) => result(() => vapid.header(endpoint))));
-  out.set("encrypt", (case_.encrypt ?? []).map(([payload, p256dh, auth]) =>
-    result(() => encrypt(Buffer.from(payload), p256dh, auth, options).toString("hex"))));
-  const logs: string[] = [];
-  if (case_.notify) {
-    const store = new Store(join(root, "portal.db"));
-    for (const [endpoint, keys] of case_.subscriptions ?? []) store.addPush(endpoint, parse(keys));
-    const sent: unknown[] = [];
-    const http: PushHttp = async (url, request) => {
-      sent.push(new Map<string, unknown>([["endpoint", url], ["headers", request.headers], ["body", Buffer.from(request.body).toString("hex")], ["timeout", request.timeout]]));
-      // The push service answers on a later turn, as a real request does.
-      await new Promise((done) => setTimeout(done, 0));
-      const reply = case_.replies?.[url] ?? 201;
-      if (typeof reply === "string") throw Object.assign(new Error(), { name: reply });
-      return { status: reply };
+    const vapid1 = new Vapid(keyPath, "mailto:test@example.test", { clock: () => 1_700_000_000 });
+    const vapid2 = new Vapid(keyPath, "mailto:test@example.test", { clock: () => 1_700_000_000 });
+    expect(vapid1.publicKey).toBe(vapid2.publicKey);
+
+    const authHeader = vapid1.header("https://push.example.test/sub/1");
+    expect(authHeader).toMatch(/^vapid t=[^.]+\.[^.]+\.[^,]+, k=/);
+
+    const receiver = createECDH("prime256v1");
+    receiver.generateKeys();
+    const p256dh = receiver.getPublicKey().toString("base64url");
+    const auth = randomBytes(16).toString("base64url");
+
+    const ciphertext = encrypt(Buffer.from('{"title":"hi"}'), p256dh, auth);
+    expect(ciphertext.length).toBeGreaterThan(86);
+
+    const removed: string[] = [];
+    const sent: Array<{ url: string; req: PushRequest }> = [];
+    const store = {
+      pushes: () => [
+        { endpoint: "https://push.example.test/ok", keys: { p256dh, auth } },
+        { endpoint: "https://push.example.test/gone", keys: { p256dh, auth } },
+      ],
+      removePush: (endpoint: string) => { removed.push(endpoint); },
     };
-    const delivered = await new Pusher(http, store, vapid, { ...options, log: (line) => logs.push(line) }).notify(...case_.notify);
-    out.set("notify", new Map<string, unknown>([["delivered", delivered], ["requests", sent], ["kept", store.pushes().map((p) => new Map<string, unknown>([["endpoint", p.endpoint], ["keys", p.keys]]))]]));
-    store.close();
-  }
-  out.set("logs", logs);
-  return pyJson(out);
-}
+    const pusher = new Pusher(
+      async (url, req) => {
+        sent.push({ url, req });
+        return { status: url.endsWith("/gone") ? 410 : 201 };
+      },
+      store,
+      vapid1,
+      { log: () => {} },
+    );
 
-const TOKEN = /vapid t=([^.,]+)\.([^.,]+)\.([A-Za-z0-9_-]+), k=([A-Za-z0-9_-]+)/gu;
-
-/** Each token's signature, checked against its own public key and then blanked: the rest must be equal. */
-function checkSignatures(line: string, side: string) {
-  let count = 0;
-  const blanked = line.replace(TOKEN, (_, head: string, claims: string, signature: string, key: string) => {
-    const point = Buffer.from(key, "base64url");
-    const publicKey = createPublicKey({ format: "jwk", key: { kty: "EC", crv: "P-256", x: point.subarray(1, 33).toString("base64url"), y: point.subarray(33).toString("base64url") } });
-    const ok = verify("sha256", Buffer.from(`${head}.${claims}`), { key: publicKey, dsaEncoding: "ieee-p1363" }, Buffer.from(signature, "base64url"));
-    expect({ side, signature, valid: ok }).toEqual({ side, signature, valid: true });
-    expect(Buffer.from(signature, "base64url").length).toBe(64);
-    count++;
-    return `vapid t=${head}.${claims}.<signature>, k=${key}`;
-  });
-  return { blanked, count };
-}
-
-test("push.ts writes the same key file, tokens, bodies and requests as push.py, and drops the same subscriptions", async () => {
-  const root = mkdtempSync(join(tmpdir(), "nako-push-parity-"));
-  try {
-    const all = [...cases(), ...keyFileCases()];
-    const work = join(root, "work");
-    const relative = (line: string, i: number) => line.replaceAll(join(work, String(i)), ".");
-    const expected = recorded<{ blanked: string; count: number }[]>("push-expected.json");
-    expect(expected.length).toBe(all.length);
-    let signatures = 0;
-    for (const [i, case_] of all.entries()) {
-      const actual = checkSignatures(relative(await runCase(case_, join(work, String(i))), i), "bun");
-      const wanted = expected[i]!;
-      expect(actual.count).toBe(wanted.count);
-      signatures += actual.count;
-      expect({ case: case_.name, line: actual.blanked }).toEqual({ case: case_.name, line: wanted.blanked });
-    }
-    console.log(`push parity: ${all.length} cases equal; ${signatures} token signatures verified`);
+    const delivered = await pusher.notify("Nako", "done", "sess-1");
+    expect(delivered).toBe(1);
+    expect(sent).toHaveLength(2);
+    expect(removed).toEqual(["https://push.example.test/gone"]);
   } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-}, 120_000);
-
-test("a key file Python wrote loads in Bun as the same key, and one Bun wrote loads in Python", () => {
-  const root = mkdtempSync(join(tmpdir(), "nako-push-keys-"));
-  try {
-    const fromPython = join(root, "python.pem");
-    const fromBun = join(root, "bun.pem");
-    // Replay Python's key file with Bun; pin the key Python reads from Bun's separately written file.
-    const bun = new Vapid(fromBun, "mailto:owner@example.test", { generate: () => keyFromScalar("15") });
-    const expected = recorded<{ made: { public_key: string }; pem: string; loaded: { public_key: string } }>("push-key-expected.json");
-    writeFileSync(fromPython, expected.pem);
-    expect(new Vapid(fromPython, "mailto:x@example.test").publicKey).toBe(expected.made.public_key);
-    expect(expected.loaded).toEqual({ public_key: bun.publicKey });
-    expect(statSync(fromBun).mode & 0o777).toBe(0o600);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
   }
 });

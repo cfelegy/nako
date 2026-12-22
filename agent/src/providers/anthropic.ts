@@ -1,14 +1,11 @@
-/** Anthropic Messages API (/v1/messages) streaming client for API keys and Claude subscription OAuth. */
+/** Anthropic Messages API (/v1/messages) streaming client for API keys. Claude subscriptions run through claude-cli.ts. */
 import type { Credential } from "./auth.ts";
 import { type FetchLike, ProviderHttpError, parseJsonObject, postJson, readSse } from "./http.ts";
 import { fitImageForModel, MAX_IMAGE_BASE64_BYTES } from "../tools/vision.ts";
 import type { ChatMessage, CompletionRequest, ContentPart, ProviderClient, StreamEvent, UsageStats } from "./types.ts";
 
 export const ANTHROPIC_BASE_URL = "https://api.anthropic.com";
-export const CLAUDE_CODE_SYSTEM_PREFIX = "You are Claude Code, Anthropic's official CLI for Claude.";
 const COMMON_BETAS = ["interleaved-thinking-2025-05-14", "fine-grained-tool-streaming-2025-05-14"];
-const OAUTH_BETAS = ["claude-code-20250219", "oauth-2025-04-20"];
-const CLAUDE_CODE_VERSION_FALLBACK = "2.1.74";
 const CACHE = { type: "ephemeral" } as const;
 
 export type CredentialSource = {
@@ -23,34 +20,19 @@ export type AnthropicClientOptions = {
   credentials: CredentialSource;
   fetch?: FetchLike;
   defaultMaxTokens?: number;
-  /** Claude Code version sent as the OAuth user agent; detected from `claude --version` when omitted. */
-  claudeCodeVersion?: string;
 };
 
 type Block = Record<string, unknown>;
 type WireMessage = { role: "user" | "assistant"; content: Block[] };
 
-let detectedClaudeVersion: string | undefined;
-function claudeCodeVersion(): string {
-  if (detectedClaudeVersion) return detectedClaudeVersion;
-  const claude = Bun.which("claude");
-  const out = claude ? Bun.spawnSync([claude, "--version"], { stdout: "pipe", stderr: "ignore" }) : null;
-  const match = out ? /(\d+\.\d+\.\d+)/.exec(out.stdout.toString()) : null;
-  detectedClaudeVersion = match?.[1] ?? CLAUDE_CODE_VERSION_FALLBACK;
-  return detectedClaudeVersion;
+export function anthropicHeaders(cred: Credential): Record<string, string> {
+  if (cred.kind !== "api-key") throw new Error("Anthropic needs an API key");
+  return { "anthropic-version": "2023-06-01", "x-api-key": cred.apiKey, "anthropic-beta": COMMON_BETAS.join(",") };
 }
 
 /** Native ids for the API: Nako's `[1m]` context suffix is a routing hint, not part of the model id. */
 export function anthropicModelId(model: string): string {
   return model.replace(/\[1m\]$/, "");
-}
-
-/**
- * OAuth billing treats single-underscore `mcp_` tool names as a third-party fingerprint, so they go
- * over the wire as `mcp__…` and are mapped back on the way in.
- */
-function wireToolName(name: string, oauth: boolean): string {
-  return oauth && name.startsWith("mcp_") && !name.startsWith("mcp__") ? `mcp__${name.slice(4)}` : name;
 }
 
 function contentBlocks(content: string | ContentPart[]): Block[] {
@@ -80,14 +62,18 @@ export async function fitAnthropicImages(messages: ChatMessage[]): Promise<ChatM
   }));
 }
 
-export function toAnthropicMessages(messages: ChatMessage[], oauth: boolean): { system: string[]; messages: WireMessage[] } {
+export function toAnthropicMessages(messages: ChatMessage[]): { system: string[]; messages: WireMessage[] } {
   const system: string[] = [];
   const out: WireMessage[] = [];
   const push = (role: "user" | "assistant", blocks: Block[]) => {
     if (blocks.length === 0) return;
     const last = out.at(-1);
-    if (last?.role === role) last.content.push(...blocks);
-    else out.push({ role, content: blocks });
+    if (last?.role !== role) out.push({ role, content: blocks });
+    else {
+      // With thinking on, an assistant message must start with its thinking block.
+      const thinking = blocks.filter(block => block.type === "thinking");
+      last.content = [...thinking, ...last.content, ...blocks.filter(block => block.type !== "thinking")];
+    }
   };
 
   for (const msg of messages) {
@@ -106,7 +92,7 @@ export function toAnthropicMessages(messages: ChatMessage[], oauth: boolean): { 
       }
       blocks.push(...contentBlocks(msg.content));
       for (const call of msg.toolCalls ?? []) {
-        blocks.push({ type: "tool_use", id: call.id, name: wireToolName(call.name, oauth), input: call.arguments });
+        blocks.push({ type: "tool_use", id: call.id, name: call.name, input: call.arguments });
       }
       push("assistant", blocks);
     }
@@ -120,7 +106,6 @@ export class AnthropicClient implements ProviderClient {
   readonly #credentials: CredentialSource;
   readonly #fetch: FetchLike;
   readonly #defaultMaxTokens: number;
-  readonly #claudeCodeVersion: string | undefined;
 
   constructor(options: AnthropicClientOptions) {
     this.id = options.id ?? "anthropic";
@@ -128,28 +113,11 @@ export class AnthropicClient implements ProviderClient {
     this.#credentials = options.credentials;
     this.#fetch = options.fetch ?? fetch;
     this.#defaultMaxTokens = options.defaultMaxTokens ?? 32_000;
-    this.#claudeCodeVersion = options.claudeCodeVersion;
   }
 
-  #headers(cred: Credential): Record<string, string> {
-    const headers: Record<string, string> = { "anthropic-version": "2023-06-01", accept: "text/event-stream" };
-    if (cred.kind === "api-key") {
-      headers["x-api-key"] = cred.apiKey;
-      headers["anthropic-beta"] = COMMON_BETAS.join(",");
-    } else if (cred.kind === "oauth") {
-      headers.authorization = `Bearer ${cred.accessToken}`;
-      headers["anthropic-beta"] = [...COMMON_BETAS, ...OAUTH_BETAS].join(",");
-      headers["user-agent"] = `claude-code/${this.#claudeCodeVersion ?? claudeCodeVersion()} (external, cli)`;
-      headers["x-app"] = "cli";
-    } else {
-      throw new Error("Anthropic needs an API key or an OAuth token");
-    }
-    return headers;
-  }
-
-  buildBody(req: CompletionRequest, oauth: boolean): Record<string, unknown> {
-    const converted = toAnthropicMessages(req.messages, oauth);
-    const systemTexts = [...(oauth ? [CLAUDE_CODE_SYSTEM_PREFIX] : []), ...(req.systemPrompt ? [req.systemPrompt] : []), ...converted.system];
+  buildBody(req: CompletionRequest): Record<string, unknown> {
+    const converted = toAnthropicMessages(req.messages);
+    const systemTexts = [...(req.systemPrompt ? [req.systemPrompt] : []), ...converted.system];
     const system: Block[] = systemTexts.map((text) => ({ type: "text", text }));
     // Cache breakpoints: the stable prefix (system + tools) and the newest user turn.
     const lastSystem = system.at(-1);
@@ -163,7 +131,7 @@ export class AnthropicClient implements ProviderClient {
       }
     }
     const tools = (req.tools ?? []).map((t) => ({
-      name: wireToolName(t.name, oauth),
+      name: t.name,
       description: t.description,
       input_schema: t.inputSchema,
     }));
@@ -186,29 +154,12 @@ export class AnthropicClient implements ProviderClient {
     return body;
   }
 
-  async #open(req: CompletionRequest): Promise<{ res: Response; oauth: boolean }> {
-    const messages = await fitAnthropicImages(req.messages);
-    const prepared = messages === req.messages ? req : { ...req, messages };
-    let cred = await this.#credentials.get();
-    for (let attempt = 0; ; attempt++) {
-      const oauth = cred.kind === "oauth";
-      try {
-        const res = await postJson(this.#fetch, this.id, `${this.#baseUrl}/v1/messages`, this.#headers(cred), this.buildBody(prepared, oauth), req.signal);
-        return { res, oauth };
-      } catch (error) {
-        if (attempt === 0 && error instanceof ProviderHttpError && error.status === 401 && this.#credentials.refresh) {
-          cred = await this.#credentials.refresh();
-          continue;
-        }
-        throw error;
-      }
-    }
-  }
-
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
-    const { res, oauth } = await this.#open(req);
-    const toolNames = new Map((req.tools ?? []).map((t) => [wireToolName(t.name, oauth), t.name]));
-    const decoder = new AnthropicStreamDecoder(this.id, toolNames);
+    const messages = await fitAnthropicImages(req.messages);
+    const res = await postJson(this.#fetch, this.id, `${this.#baseUrl}/v1/messages`, {
+      ...anthropicHeaders(await this.#credentials.get()), accept: "text/event-stream",
+    }, this.buildBody({ ...req, messages }), req.signal);
+    const decoder = new AnthropicStreamDecoder(this.id, new Map());
     for await (const sse of readSse(res.body)) yield* decoder.handle(sse.data);
     yield* decoder.finish();
   }
@@ -223,7 +174,7 @@ export class AnthropicStreamDecoder {
   readonly #toolNames: Map<string, string>;
   readonly #blocks = new Map<number, OpenBlock>();
   readonly #usage: UsageStats = { inputTokens: 0, outputTokens: 0 };
-  #finishReason = "stop";
+  #finishReason = "";
 
   constructor(provider: string, toolNames: Map<string, string>) {
     this.#provider = provider;
@@ -233,6 +184,9 @@ export class AnthropicStreamDecoder {
   handle(raw: string): StreamEvent[] {
     const data = parseJsonObject(raw);
     switch (data.type) {
+      case "message_stop":
+        this.#finishReason ||= "stop";
+        return [];
       case "message_start":
         this.#start(((data.message as Block | undefined)?.usage ?? {}) as Num);
         return [{ type: "request-accepted" }];

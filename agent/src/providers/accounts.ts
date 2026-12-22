@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { BadRequestError } from "../errors.ts";
 import { type AuthJson, decodeJwtPayload, writePrivateJson } from "./auth.ts";
+import { memberCliBusy } from "./member-cli.ts";
 
 export type AccountProvider = "openai-codex" | "claude-subscription";
 type Fields = Record<string, unknown>;
@@ -66,14 +68,47 @@ function claudeAccounts(home: string) {
     .map(entry => claudeInfo(join(root, entry.name), entry.name));
 }
 
+export function isAccountProvider(id: string): id is AccountProvider {
+  return id === "claude-subscription" || id === "openai-codex";
+}
+
 export function accountSettings(home: string, provider: string) {
   if (provider === "openai-codex") {
-    return { login: "code", accounts: codexRows(read(join(home, "auth.json"))).map(row => codexInfo(row).account) };
+    return { login: "code" as const, accounts: codexRows(read(join(home, "auth.json"))).map(row => codexInfo(row).account) };
   }
   if (provider === "claude-subscription") {
-    return { login: "paste", accounts: claudeAccounts(home).map(row => row.account) };
+    return { login: "paste" as const, accounts: claudeAccounts(home).map(row => row.account) };
   }
   return {};
+}
+
+export function removeMemberAccount(home: string, slug: string, id: string): void {
+  if (slug === "claude-subscription") {
+    // Use a real directory entry, never a path from the request (or a symlink).
+    const root = join(home, "claude-logins");
+    if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) throw new Error("Account not found");
+    const entry = claudeAccounts(home).find(row => row.account.id === id);
+    if (!entry) throw new Error("Account not found");
+    const directory = join(root, entry.account.id);
+    if (memberCliBusy(directory)) throw new BadRequestError("Claude is using this login. Try again when it finishes.");
+    rmSync(directory, { recursive: true });
+    return;
+  }
+  if (slug !== "openai-codex") throw new Error("Unsupported provider");
+  const path = join(home, "auth.json");
+  const auth: AuthJson = read(path);
+  const rows = codexRows(auth);
+  const removed = rows.find(row => codexInfo(row).account.id === id);
+  if (!removed) throw new Error("Account not found");
+  const active = auth.providers?.[slug]?.tokens;
+  const remaining = rows.filter(row => row !== removed);
+  if (active && auth.providers && codexInfo(active).identity === codexInfo(removed).identity) {
+    const next = remaining.find(row => string(row.access_token));
+    if (next) auth.providers[slug] = { tokens: next };
+    else delete auth.providers[slug];
+  }
+  auth.credential_pool = { ...auth.credential_pool, [slug]: remaining };
+  writePrivateJson(path, auth);
 }
 
 export function saveLogin(home: string, provider: AccountProvider, directory: string): LoginResult {

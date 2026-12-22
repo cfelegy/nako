@@ -1,7 +1,10 @@
 # Agent guide
 
-- CI runs no tests. Before merging, run the checks for what you changed: `bun run check` in `agent/` or `portal/server/`, `bun run check` in `portal/web/` (typecheck, lint, then `bun run build` and commit the bundle). `bun run check` at the root runs everything.
-- Write no frontend tests: nothing for `portal/web`, the Electron shell in `portal/desktop`, or the Android shell in `portal/android`. Check UI changes by using them.
+- Design and review changes against the [design principles](docs/design.md). Update affected guides in the same change and remove obsolete instructions.
+- Before submitting or approving a change, check the [personal data and identity rules](README.md#contributing). Block violations.
+- There is no PR CI in this repo: all checks and tests are for local verification only (do not add check or test workflows to GitHub Actions; Actions is only for releases and the `main` branch source guard). Before merging, run the checks and tests locally for what you changed: `bun run check` in `agent/` or `portal/server/`, `cargo test` (and `cargo check --locked --lib --target wasm32-unknown-unknown`) in `clients/`. `bun run check` at the root runs the agent and portal server checks and tests.
+- For local Rust builds and previews from `clients/`, use `../scripts/nako-cargo build --locked` or `../scripts/nako-cargo run --locked` ([setup](clients/README.md#run-locally)). Keep the stable checks above. Local work always uses dev builds, including timing and size checks: never pass `--release` or a custom release profile. Only the release script makes release builds. If a result truly needs one, ask the owner first.
+- Write no frontend tests. Check UI changes by using them.
 - Open every PR against `develop` and squash merge it. Releases go `develop` to `main` through a PR merged with a merge commit. Never push to either branch directly.
-- Releases come from CI only (`.github/workflows/release.yml`): a merge to `develop` publishes `nightly`, and a `v*` tag on `main` publishes that stable release. Don't build or publish releases by hand.
+- Agent and Portal releases come from CI only (`.github/workflows/release.yml`): a merge to `develop` publishes `nightly`, and a `v*` tag on `main` publishes that stable release. Don't build or publish those by hand. Rune client releases (Windows, macOS, web, Android) are built and published locally via `scripts/release/release-desktop-local.sh`.
 - Never edit an installed release (`~/.local/share/nako/releases/*`) or point a service at a checkout or a specific release folder. Merge the fix and let the release publish. The owner installs it with the update button by Nako's version in the Portal; don't install or promote a release yourself.

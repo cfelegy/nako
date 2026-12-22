@@ -3,7 +3,7 @@ import { defineTool, type RegisteredTool } from "./registry.ts";
 
 export type McpSignInHost = {
   /** Opens a browser sign-in for a configured server and returns the page to send the user to. */
-  start: (profile: string, server: string) => Promise<{ authorization_url: string | null; error: string | null }>;
+  start: (server: string) => Promise<{ authorization_url: string | null; error: string | null }>;
   /** Hands the address the sign-in page sent the browser to back to the open sign-in. */
   finish: (server: string, code: string | null, state: string | null, error: string | null, iss: string | null) => Promise<string>;
 };
@@ -27,9 +27,9 @@ export function createMcpSignInTools(host: McpSignInHost): RegisteredTool[] {
         server: z.string().min(1),
         url: z.string().optional(),
       }),
-      execute: async ({ action, server, url }, ctx) => {
+      execute: async ({ action, server, url }) => {
         if (action === "start") {
-          const started = await host.start(ctx.profileName, server);
+          const started = await host.start(server);
           if (!started.authorization_url) return { error: started.error || "The server didn't give a sign-in page" };
           return { sign_in_url: started.authorization_url };
         }

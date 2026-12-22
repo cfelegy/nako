@@ -34,6 +34,7 @@ function nakoTool(update: Update, host?: AgentToolHost): string | undefined {
 }
 
 type AcpResult = {
+  agentInfo?: { name?: string; version?: string };
   agentCapabilities?: {
     promptCapabilities?: { image?: boolean };
     _meta?: { antigravity?: { systemPrompt?: { append?: boolean } } };
@@ -152,13 +153,16 @@ async function permissionOutcome(
   params: { toolCall: Update; options: { kind: string; optionId: string }[] },
   host: AgentToolHost | undefined,
   signal: AbortSignal,
+  reads?: Set<string>,
 ) {
   const u = params.toolCall;
   let allow = false;
   try {
-    allow =
-      !!nakoTool(u, host) ||
-      !!(host?.nativeTools && (await host.approve(u.title ?? "Antigravity tool", u.rawInput ?? {}, signal)));
+    // Only use a repeat option as an eligibility signal. Never select an ACP-wide grant.
+    const repeat = u.kind === "read" && !("_meta" in u) && !("_meta" in params) &&
+      params.options.some(o => o.kind === "allow_always") && params.options.some(o => o.kind === "allow_once");
+    allow = !!nakoTool(u, host) || !!(host?.nativeTools &&
+      await host.approve(u.title ?? "Antigravity tool", u.rawInput ?? {}, signal, repeat ? reads : undefined));
   } catch {
     /* No available approval channel. */
   }
@@ -168,6 +172,7 @@ async function permissionOutcome(
 
 export type AgySessionOptions = {
   command: string[];
+  member?: boolean;
   cwd: string;
   env: Record<string, string | undefined>;
   model: string;
@@ -179,7 +184,9 @@ export type AgySessionOptions = {
   signal?: AbortSignal;
 };
 
-/** One `agy acp` process holding one conversation. Prompts run one at a time and each adds to it. */
+type LivePrompt = (parts: AcpPromptPart[], save: (confirmed: boolean) => Promise<void>) => Promise<boolean>;
+
+/** One `agy acp` process holding one conversation. Only an explicit steer may overlap a prompt. */
 export class AgySession {
   readonly #proc;
   readonly #readline;
@@ -190,15 +197,18 @@ export class AgySession {
   #turn: AgyToolTurn | undefined;
   #nextId = 1;
   #sessionId = "";
+  #supportsLiveActions = false;
+  #reads?: Set<string>;
   #imageInput = false;
   #systemPending = false;
   #closed = false;
 
   private constructor(options: AgySessionOptions) {
     this.#systemPrompt = options.systemPrompt;
-    this.#bridge = options.tools.length ? serveAgyTools(() => this.#turn) : undefined;
+    this.#bridge = options.tools.length ? serveAgyTools(() => this.#turn, options.tools) : undefined;
     this.#geminiDir = privateGeminiDir(options.env, this.#bridge, options.tools);
-    this.#proc = Bun.spawn([...options.command, "acp", "--include-default-customizations=false", ...this.#geminiDir.args], {
+    const args = options.member ? ["--agent=nako", "--disable-telemetry"] : this.#geminiDir.args;
+    this.#proc = Bun.spawn([...options.command, "acp", "--include-default-customizations=false", ...args], {
       cwd: options.cwd,
       env: options.env,
       stdin: "pipe",
@@ -227,6 +237,15 @@ export class AgySession {
   async #start(options: AgySessionOptions): Promise<void> {
     const signal = options.signal ?? new AbortController().signal;
     const init = await this.#call("initialize", { protocolVersion: 1, clientCapabilities: {} }, signal, options.timeoutMs);
+    const version = init.agentInfo?.name === "Antigravity ACP Server" ? init.agentInfo.version ?? "" : "";
+    if (options.member && !Bun.semver.satisfies(version, ">=1.5.32")) {
+      throw new Error("Antigravity does not support isolated chat");
+    }
+    // Earlier versions could offer persistent choices on forced asks and hang a steered prompt.
+    if (Bun.semver.satisfies(version, ">=1.5.31")) {
+      this.#supportsLiveActions = true;
+      this.#reads = new Set();
+    }
     this.#imageInput = !!init.agentCapabilities?.promptCapabilities?.image;
     const append = !!this.#systemPrompt && canAppendSystem(init.agentCapabilities);
     this.#systemPending = !!this.#systemPrompt && !append;
@@ -262,14 +281,12 @@ export class AgySession {
     }
   }
 
-  /** Updates, requests agy makes of us, and errors: everything but the turn's own answer and permissions. */
+  /** Updates and requests other than permissions. */
   *#other(frame: Frame, transcript: AcpTranscript): Generator<StreamEvent> {
     if (frame.method === "session/update") {
       if (!frame.params.sessionId || frame.params.sessionId === this.#sessionId) yield* transcript.update(frame.params.update);
     } else if (frame.method && frame.id !== undefined) {
       this.#refuse(frame);
-    } else if (frame.error) {
-      this.#fail(frame);
     }
   }
 
@@ -298,8 +315,57 @@ export class AgySession {
     throw new Error("Antigravity session closed without a response");
   }
 
-  /** One turn. A turn that doesn't finish cleanly closes the session: agy may still be working on it. */
-  async *prompt(prompt: AcpPromptPart[], host: AgentToolHost | undefined, parent: AbortSignal | undefined, timeoutMs: number): AsyncGenerator<StreamEvent> {
+  // The original request and a steer share one frame reader. Either response can arrive first.
+  #prompts(original: number, signal: AbortSignal, blocked: () => boolean, setLive?: (send?: LivePrompt) => void) {
+    let primary: AcpResult | undefined;
+    let pending: { id: number; settle: (accepted: boolean | null) => Promise<void> } | undefined;
+    const steer: LivePrompt = (parts, save) => {
+      if (pending || primary || blocked() || signal.aborted || !this.alive ||
+          (!this.#imageInput && parts.some(part => part.type === "image"))) return Promise.resolve(false);
+      const id = this.#nextId++;
+      return new Promise((resolve, reject) => {
+        this.#send({ id, method: "session/prompt", params: { sessionId: this.#sessionId, prompt: parts } });
+        pending = { id, settle: async accepted => {
+          try {
+            // An explicit refusal leaves the queue intact. Don't replay an ambiguous write.
+            if (accepted !== false) await save(accepted === true);
+            resolve(accepted === true);
+          } catch (error) {
+            reject(error);
+            throw error;
+          }
+        } };
+      });
+    };
+    let started = false;
+    return {
+      start: () => {
+        if (!started && this.#supportsLiveActions && !primary) setLive?.(steer);
+        started = true;
+      },
+      response: async (frame: Frame) => {
+        if (pending && frame.id === pending.id) {
+          const delivery = pending;
+          pending = undefined;
+          await delivery.settle(frame.error ? false : frame.result?.stopReason === "end_turn" ? true : null);
+        } else if (frame.id === original && !frame.error) {
+          primary = frame.result ?? {};
+        } else if (frame.error) this.#fail(frame);
+        return pending ? undefined : primary;
+      },
+      close: () => {
+        setLive?.();
+        return pending?.settle(null);
+      },
+    };
+  }
+
+  /**
+   * One turn. A turn that doesn't finish cleanly closes the session: agy may still be working on it.
+   * A quiet agy is left to think; only a tool that never finishes ends the turn.
+   */
+  async *prompt(prompt: AcpPromptPart[], host: AgentToolHost | undefined, parent: AbortSignal | undefined,
+    setLive?: (send?: LivePrompt) => void): AsyncGenerator<StreamEvent> {
     parent?.throwIfAborted();
     if (!this.alive) throw new Error("Antigravity session closed without a response");
     if (prompt.some(part => part.type === "image") && !this.#imageInput) throw new Error("Antigravity CLI lacks image support");
@@ -311,14 +377,14 @@ export class AgySession {
     let awaitingApproval = 0;
     const resetTimer = () => {
       clearTimeout(timer);
-      if (awaitingApproval) return;
-      const limit = quietLimit(transcript.running.size > 0, timeoutMs);
-      timer = setTimeout(() => idle.abort(new Error(limit.message)), limit.ms);
+      if (awaitingApproval || !transcript.running.size) return;
+      timer = setTimeout(() => idle.abort(new Error(`Antigravity tool call ran longer than ${TOOL_RUN_LIMIT_MS / 60_000} minutes`)), TOOL_RUN_LIMIT_MS);
     };
     const transcript = new AcpTranscript(host);
     const id = this.#nextId++;
     const parts = this.#systemPending ? [{ type: "text" as const, text: this.#systemPrompt + "\n\n" }, ...prompt] : prompt;
     this.#systemPending = false;
+    const prompts = this.#prompts(id, signal, () => awaitingApproval > 0, setLive);
     let finished = false;
     resetTimer();
     try {
@@ -328,7 +394,8 @@ export class AgySession {
         if (frame.method === "session/request_permission") {
           awaitingApproval++;
           resetTimer();
-          void permissionOutcome(frame.params, host, signal)
+          const reads = frame.params.sessionId === this.#sessionId ? this.#reads : undefined;
+          void permissionOutcome(frame.params, host, signal, reads)
             .then((outcome) => {
               if (signal.aborted) return undefined;
               this.#send({ id: frame.id, result: { outcome } });
@@ -336,13 +403,19 @@ export class AgySession {
               return resetTimer();
             })
             .catch((error) => idle.abort(error));
-        } else if (frame.id === id && !frame.method && !frame.error) {
+        } else if (!frame.method) {
+          const result = await prompts.response(frame);
+          if (!result) continue;
           if (transcript.running.size) throw new Error("Antigravity ended the turn with unfinished tools");
-          yield* finishTurn(frame.result ?? {}, transcript.answer);
+          yield* finishTurn(result, transcript.answer);
           finished = true;
           return;
         } else {
-          yield* this.#other(frame, transcript);
+          for (const event of this.#other(frame, transcript)) {
+            // Before the first event a failed request may still fall back to another provider.
+            prompts.start();
+            yield event;
+          }
           resetTimer();
         }
       }
@@ -354,7 +427,11 @@ export class AgySession {
       clearTimeout(timer);
       lifetime.abort();
       this.#turn = undefined;
-      if (!finished) await this.close();
+      try {
+        await prompts.close();
+      } finally {
+        if (!finished) await this.close();
+      }
     }
   }
 
@@ -367,13 +444,6 @@ export class AgySession {
     await this.#proc.exited;
     this.#geminiDir.remove();
   }
-}
-
-/** A running tool is quiet on purpose; only a tool that never finishes should end the turn. */
-function quietLimit(toolRunning: boolean, timeoutMs: number): { ms: number; message: string } {
-  return toolRunning
-    ? { ms: TOOL_RUN_LIMIT_MS, message: `Antigravity tool call ran longer than ${TOOL_RUN_LIMIT_MS / 60_000} minutes` }
-    : { ms: timeoutMs, message: `Antigravity response exceeded ${timeoutMs / 1000} seconds of inactivity` };
 }
 
 /**

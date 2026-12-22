@@ -3,6 +3,7 @@
   "private": true,
   "scripts": {
     "setup": "bash scripts/setup.sh",
+    "contracts": "bun portal/server/generate-contracts.ts",
     "check": "bash scripts/check.sh",
     "agent": "bun agent/bin/nako-bun.ts",
     "portal": "bun portal/server/serve.ts"

@@ -9,7 +9,7 @@ const READ_CHAR_BUDGET = 100_000;
 const MAX_LINE_CHARS = 2_000;
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tiff"]);
 
-/** Remembers which files each session has seen, and their mtime, so writes can't clobber unseen changes. */
+/** Track reads and modification times per session so write_file can reject unseen or changed files. */
 export class ReadTracker {
   readonly #seen = new Map<string, Map<string, number>>();
 

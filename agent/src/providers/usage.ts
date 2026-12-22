@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { memberAgyProcess, withMemberAgy } from "./member-agy.ts";
+import { agyAccount } from "./signin.ts";
 import type { Credential } from "./auth.ts";
 import type { FetchLike } from "./http.ts";
 import { CODEX_BASE_URL, OPENROUTER_BASE_URL } from "./openai.ts";
@@ -58,6 +60,16 @@ function codexHeaders(credential: Credential): Record<string, string> {
   return headers;
 }
 
+function codexCredits(body: Json) {
+  const credits = object(body.credits);
+  const raw = credits.balance;
+  const balance = number(typeof raw === "string" && raw.trim() ? Number(raw) : raw);
+  if (balance === null || balance < 0 || credits.unlimited === true) return undefined;
+  const in_use = object(body.rate_limit).limit_reached === true && balance > 0 && credits.has_credits !== false
+    && credits.overage_limit_reached !== true && object(body.spend_control).reached !== true;
+  return { balance, in_use };
+}
+
 export async function codexUsage(credential: Credential, fetchImpl: FetchLike, baseUrl = CODEX_BASE_URL) {
   const res = await fetchImpl(codexUrl(baseUrl, "usage"), { headers: codexHeaders(credential), signal: AbortSignal.timeout(15_000) });
   if (!res.ok) throw new Error(`ChatGPT usage request failed (HTTP ${res.status})`);
@@ -65,6 +77,7 @@ export async function codexUsage(credential: Credential, fetchImpl: FetchLike, b
   const available = number(object(body.rate_limit_reset_credits).available_count);
   return {
     windows: codexWindows(body),
+    credits: codexCredits(body),
     ...(available !== null && Number.isSafeInteger(available) && available >= 0
       ? { resets: { available, usable: available > 0, account: codexResetAccount(credential) } } : {}),
   };
@@ -136,9 +149,10 @@ function agyGroup(name: unknown): string {
 /** One window per agy quota bucket; a bucket without a remaining fraction is skipped, never zero-filled. */
 export function agyWindows(body: Json): UsageWindow[] {
   const command = object(body.command);
-  if (body.status !== "SUCCESS" || body.num_turns !== 0 || command.name !== "usage") return [];
+  const data = body.command ? object(command.data) : body;
+  if (body.command && (body.status !== "SUCCESS" || body.num_turns !== 0 || command.name !== "usage")) return [];
   const windows: UsageWindow[] = [];
-  for (const group of Array.isArray(object(command.data).groups) ? (object(command.data).groups as unknown[]) : []) {
+  for (const group of Array.isArray(data.groups) ? data.groups : []) {
     const name = agyGroup(object(group).name);
     for (const item of Array.isArray(object(group).buckets) ? (object(group).buckets as unknown[]) : []) {
       const bucket = object(item);
@@ -156,36 +170,62 @@ export function agyWindows(body: Json): UsageWindow[] {
   return windows;
 }
 
-// Print-mode slash commands arrived in agy 1.1.11; older builds send "/usage" to the model and spend quota.
-const MIN_AGY_VERSION = [1, 1, 11];
-
-async function runAgy(command: string, args: string[], cwd: string, timeoutMs: number): Promise<string | null> {
-  const proc = Bun.spawn([command, ...args], {
-    cwd, env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, stdin: "ignore", stdout: "pipe", stderr: "ignore",
-  });
-  const timer = setTimeout(() => proc.kill("SIGKILL"), timeoutMs);
+function parseAgyWindows(text: string): UsageWindow[] {
   try {
-    const text = await new Response(proc.stdout).text();
-    return (await proc.exited) === 0 ? text : null;
-  } finally {
-    clearTimeout(timer);
+    return agyWindows(object(JSON.parse(text)));
+  } catch {
+    return [];
   }
 }
 
-/** Quota windows from `agy -p /usage`, which agy answers from its own sign-in without a model turn. */
-export async function agyUsage(command: string): Promise<UsageWindow[]> {
+async function runAgy(command: string, args: string[], cwd: string, timeoutMs: number, env: NodeJS.ProcessEnv = process.env) {
+  const proc = Bun.spawn([command, ...args], {
+    cwd, env: { ...env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    timeout: timeoutMs, killSignal: "SIGKILL",
+  });
+  const stderr = new Response(proc.stderr).text();
+  try {
+    let text = "";
+    const decoder = new TextDecoder();
+    for await (const chunk of proc.stdout) {
+      text += decoder.decode(chunk, { stream: true });
+      // agy can keep running after printing its single JSON response.
+      if (args[0] === "usage" && text.trimEnd().endsWith("}")) {
+        const windows = parseAgyWindows(text);
+        if (windows.length) return { text, windows, signedOut: false };
+      }
+    }
+    const code = await proc.exited;
+    const signedOut = code === 1 && /please sign in|not signed in/i.test(await stderr);
+    text = code === 0 ? text + decoder.decode() : "";
+    return { text, windows: args[0] === "-p" ? parseAgyWindows(text) : [], signedOut };
+  } finally {
+    if (proc.exitCode === null) proc.kill("SIGKILL");
+    await Promise.all([proc.exited, stderr]);
+  }
+}
+
+async function readAgyUsage(command: string, args: string[], cwd: string, member: boolean) {
+  const env = member ? memberAgyProcess(cwd).env : process.env;
+  const [{ windows, signedOut }, account] = await Promise.all([runAgy(command, args, cwd, 8_000, env), agyAccount(command, member ? cwd : undefined)]);
+  if (signedOut) return { label: "", windows: [], note: "Signed out. Go to Settings > Providers > Add > Antigravity to reconnect." };
+  return { label: account?.email ?? "", windows, note: windows.length ? null : "Usage could not be read from Antigravity" };
+}
+
+export function memberAgyUsage(home: string, command: string) {
+  return withMemberAgy(home, command, dir => readAgyUsage(command, ["usage", "--json"], dir, true));
+}
+
+/** The dedicated quota command never opens an interactive login on a signed-out machine. */
+export async function agyUsage(command: string) {
   const cwd = mkdtempSync(join(tmpdir(), "nako-agy-usage-"));
   try {
-    const version = /(\d+)\.(\d+)\.(\d+)/.exec((await runAgy(command, ["--version"], cwd, 3_000)) ?? "")?.slice(1).map(Number);
-    const newer = version?.map((part, i) => part - MIN_AGY_VERSION[i]!).find((diff) => diff !== 0) ?? 0;
-    if (!version || newer < 0) return [];
-    const out = await runAgy(command, ["-p", "/usage", "--output-format", "json", "--print-timeout", "6s"], cwd, 8_000);
-    if (!out) return [];
-    try {
-      return agyWindows(object(JSON.parse(out)));
-    } catch {
-      return [];
-    }
+    const version = (await runAgy(command, ["--version"], cwd, 3_000)).text.match(/\d+\.\d+\.\d+/)?.[0];
+    // Before 1.1.11 print mode would send "/usage" to the model and spend quota.
+    if (!version || !Bun.semver.satisfies(version, ">=1.1.11")) throw new Error("Unsupported agy version");
+    const args = Bun.semver.satisfies(version, ">=1.5.22") ? ["usage", "--json"]
+      : ["-p", "/usage", "--output-format", "json", "--print-timeout", "6s"];
+    return await readAgyUsage(command, args, cwd, false);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

@@ -1,0 +1,162 @@
+[package]
+name = "nako-desktop-rune"
+version = "0.1.0-canary.1"
+edition = "2024"
+license = "MIT"
+description = "Native desktop client for Nako Portal built with Rune"
+repository = "https://github.com/QuillDev/nako"
+
+[lib]
+path = "launcher.rs"
+
+[[bin]]
+name = "nako-desktop-rune"
+path = "desktop/main.rs"
+
+[dependencies]
+nako-client-core = { path = "core" }
+rune.workspace = true
+
+[build-dependencies]
+embed-resource = "3"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "core",
+    "crates/api",
+    "crates/audio",
+    "crates/auth",
+    "crates/backend",
+    "crates/backend-types",
+    "crates/config",
+    "crates/contracts",
+    "crates/demo",
+    "crates/events",
+    "crates/links",
+    "crates/local-driver",
+    "crates/local-machines",
+    "crates/model",
+    "crates/preview",
+    "crates/state",
+    "crates/ui-chat",
+    "crates/ui-common",
+    "crates/ui-composer",
+    "crates/ui-desktops",
+    "crates/ui-dialogs",
+    "crates/ui-docs",
+    "crates/ui-files",
+    "crates/ui-settings",
+    "crates/ui-settings-access",
+    "crates/ui-settings-observability",
+    "crates/ui-sidebar",
+    "crates/updater",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/QuillDev/nako"
+
+[workspace.dependencies]
+nako-rune-ui = { git = "https://github.com/QuillDev/nako-rune-ui", rev = "27cdb644da4ac42245b7f243af78bc48af7b4547" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "6b78eef30f5d8a981656457d204fd4df2e324006", default-features = false }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "6b78eef30f5d8a981656457d204fd4df2e324006", features = ["markdown", "syntax", "mermaid"] }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "6b78eef30f5d8a981656457d204fd4df2e324006" }
+
+zip = { version = "=9.9.0", default-features = false }
+calamine = "=0.40.0"
+csv = "=1.4.0"
+hayro = "=0.10.0"
+chrono = { version = "0.4", default-features = false }
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+reqwest = { version = "0.12", default-features = false }
+base64 = "0.22"
+rust_h264 = "=0.6.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false }
+url = "2"
+
+dirs = "6"
+crc32fast = "1"
+flate2 = "1"
+minisign-verify = "0.3"
+rand = "0.9"
+sha2 = "0.10"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+jni = "=0.22.4"
+cpal = "0.18"
+wry = { version = "=0.57.4", default-features = false }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "AnalyserNode",
+    "AudioBuffer",
+    "AudioBufferSourceNode",
+    "AudioContext",
+    "AudioDestinationNode",
+    "AudioNode",
+    "AuthenticatorAssertionResponse",
+    "AuthenticatorAttestationResponse",
+    "AuthenticatorResponse",
+    "BaseAudioContext",
+    "Blob",
+    "BlobEvent",
+    "BlobPropertyBag",
+    "CloseEvent",
+    "Credential",
+    "CredentialCreationOptions",
+    "CredentialRequestOptions",
+    "CredentialsContainer",
+    "Document",
+    "DomException",
+    "ErrorEvent",
+    "Event",
+    "History",
+    "HtmlAnchorElement",
+    "Location",
+    "MediaDevices",
+    "MediaRecorder",
+    "MediaRecorderOptions",
+    "MediaStream",
+    "MediaStreamAudioSourceNode",
+    "MediaStreamConstraints",
+    "MediaStreamTrack",
+    "MessageEvent",
+    "Navigator",
+    "Notification",
+    "NotificationPermission",
+    "OfflineAudioContext",
+    "PublicKeyCredential",
+    "PushManager",
+    "PushSubscription",
+    "PushSubscriptionOptionsInit",
+    "RecordingState",
+    "ServiceWorkerContainer",
+    "ServiceWorkerRegistration",
+    "Storage",
+    "WebSocket",
+    "Window",
+] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+opt-level = 2
+codegen-units = 16
+incremental = true
+
+[profile.release.package."*"]
+opt-level = 2
+codegen-units = 16

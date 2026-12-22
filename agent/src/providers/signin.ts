@@ -3,22 +3,29 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { type AccountProvider, type LoginResult, saveLogin } from "./accounts.ts";
+import { BadRequestError } from "../errors.ts";
+import { type AccountProvider, type LoginResult, isAccountProvider, saveLogin } from "./accounts.ts";
+import { memberAgyProcess, requireMemberAgy, saveMemberAgy } from "./member-agy.ts";
+import { memberCliEnv } from "./member-cli.ts";
 
+type SigninProvider = AccountProvider | "antigravity";
 type Prompt = { attempt: string; mode: "paste"; url: string } |
   { attempt: string; mode: "code"; user_code: string; verification_url: string; poll_interval: number };
 type State = { status: "pending" } | { status: "done"; result: LoginResult } | { status: "error"; error: string };
 type Attempt = {
   home: string;
-  provider: AccountProvider;
+  provider: SigninProvider;
   state: State;
   finish: (code: string) => Promise<LoginResult>;
   stop: () => void;
 };
 
-function parsePrompt(provider: AccountProvider, attempt: string, output: string): Prompt | undefined {
+function parsePrompt(provider: SigninProvider, attempt: string, output: string): Prompt | undefined {
   const plain = stripVTControlCharacters(output);
-  if (provider === "claude-subscription") {
+  if (provider === "antigravity") {
+    const url = plain.match(/(https:\/\/accounts\.google\.com\/o\/oauth2\/(?:v2\/)?auth\?\S+)\s/)?.[1];
+    if (url) return { attempt, mode: "paste", url };
+  } else if (provider === "claude-subscription") {
     const url = plain.match(/(https:\/\/claude\.ai\/oauth\/authorize\?\S+)\s/)?.[1];
     if (url) return { attempt, mode: "paste", url };
   } else {
@@ -31,25 +38,76 @@ function parsePrompt(provider: AccountProvider, attempt: string, output: string)
   return undefined;
 }
 
-/** The provider CLI owns OAuth and only writes to a private, per-attempt directory. */
+function loginEnvironment(directory: string, provider: SigninProvider, member: boolean) {
+  const agy = provider === "antigravity";
+  const env: NodeJS.ProcessEnv = !member ? { ...process.env } : agy ? memberAgyProcess(directory).env : memberCliEnv(directory);
+  env.BROWSER = "/bin/true";
+  if (agy) env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+  else env[provider === "claude-subscription" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME"] = directory;
+  for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY"]) delete env[name];
+  return env;
+}
+
+export async function agyAccount(command: string, directory?: string) {
+  try {
+    const proc = Bun.spawn([command, "login", "--status"], {
+      ...(directory ? memberAgyProcess(directory) : { env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" } }),
+      stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: 3_000, killSignal: "SIGKILL",
+    });
+    const [code, output] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
+    if (code !== 0) return null;
+    const email = stripVTControlCharacters(output).match(/^Signed in as ([^\s@]+@[^\s@]+)(?:\s|$)/im)?.[1] ?? "";
+    return { id: "antigravity", label: "Antigravity", email, plan: "", signed_in: true, removable: false };
+  } catch {
+    return null;
+  }
+}
+
+/** Only the owner uses the machine-wide agy login. All member sign-ins are staged per attempt. */
 export class ProviderSignIns {
   readonly #attempts = new Map<string, Attempt>();
   constructor(
     readonly changed: (home: string) => void,
-    readonly commands = { "claude-subscription": "claude", "openai-codex": "codex" },
+    readonly commands: Partial<Record<SigninProvider, string | null>> = {},
   ) {}
 
   async start(home: string, provider: string): Promise<Prompt> {
-    if (provider !== "claude-subscription" && provider !== "openai-codex") throw new Error("Choose ChatGPT or Claude to sign in");
+    if (!isAccountProvider(provider) && provider !== "antigravity") throw new Error("Unsupported sign-in provider");
+    return this.#start(home, provider);
+  }
+
+  async startMember(home: string, provider: string, canSave: () => Promise<boolean>): Promise<Prompt> {
+    if ((!isAccountProvider(provider) && provider !== "antigravity") || typeof canSave !== "function") throw new Error("Unsupported sign-in provider");
+    return this.#start(home, provider, canSave);
+  }
+
+  #checkMember(home: string, provider: string) {
+    for (const attempt of this.#attempts.values()) {
+      if (attempt.home === home && attempt.provider === provider && attempt.state.status === "pending") {
+        throw new BadRequestError("Finish or cancel the pending sign-in first");
+      }
+    }
+  }
+
+  async #start(home: string, provider: SigninProvider, canSave?: () => Promise<boolean>): Promise<Prompt> {
+    const agy = provider === "antigravity";
     const claude = provider === "claude-subscription";
+    const command = agy ? (this.commands.antigravity === undefined ? Bun.which("agy") : this.commands.antigravity)
+      : this.commands[provider] ?? (claude ? "claude" : "codex");
+    if (!command) throw new Error("Install the Antigravity CLI (agy) on the host first.");
     const root = join(home, ".provider-signins");
     mkdirSync(root, { recursive: true, mode: 0o700 });
+    if (canSave && agy) await requireMemberAgy(command, root);
+    if (canSave) this.#checkMember(home, provider);
     const directory = mkdtempSync(join(root, "login-"));
+    const memberAgy = agy && canSave ? directory : undefined;
     const id = randomUUID();
-    const env = { ...process.env, BROWSER: "/bin/true", [claude ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME"]: directory };
-    for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY"]) delete env[name];
-    const args = claude ? ["auth", "login", "--claudeai"] : ["login", "--device-auth", "-c", 'cli_auth_credentials_store="file"'];
-    const child = spawn(this.commands[provider], args, { env, detached: true, stdio: "pipe" });
+    const env = loginEnvironment(directory, provider, !!canSave);
+    const args = agy ? ["login", "--no-browser"]
+      : claude ? ["auth", "login", "--claudeai"]
+      : ["login", "--device-auth", "-c", 'cli_auth_credentials_store="file"'];
+    if (claude && canSave) args.unshift("--setting-sources", "", "--strict-mcp-config");
+    const child = spawn(command, args, { env, cwd: agy || canSave ? directory : undefined, detached: true, stdio: "pipe" });
     const prompt = Promise.withResolvers<Prompt>();
     const completed = Promise.withResolvers<State>();
     let shown = false;
@@ -74,9 +132,9 @@ export class ProviderSignIns {
     const attempt: Attempt = {
       home, provider, state: { status: "pending" },
       finish: async (value) => {
-        if (!claude) throw new Error("Complete the OpenAI sign-in on the provider page");
+        if (provider === "openai-codex") throw new Error("Complete the OpenAI sign-in on the provider page");
         const code = value.trim();
-        if (!code || /[\r\n]/.test(code)) throw new Error("Paste the code from Claude");
+        if (!code || /[\r\n]/.test(code)) throw new Error("Paste a single authorization code or callback URL.");
         if (attempt.state.status === "pending" && !submitted) {
           submitted = true;
           finishTimer = setTimeout(abort, 90_000);
@@ -102,18 +160,24 @@ export class ProviderSignIns {
     child.stdout.setEncoding("utf8").on("data", read);
     child.stderr.setEncoding("utf8").on("data", read);
     child.stdin.on("error", abort);
-    child.on("error", () => prompt.reject(new Error(`Could not start the ${claude ? "Claude" : "Codex"} CLI`)));
-    child.once("close", (exitCode) => {
+    child.on("error", () => prompt.reject(new Error(`Could not start the ${agy ? "Antigravity (agy)" : claude ? "Claude" : "Codex"} CLI`)));
+    child.once("close", async (exitCode) => {
       clearTimeout(startTimer);
       clearTimeout(finishTimer);
       try {
-        if (!this.#attempts.has(id)) throw new Error("This sign-in expired or was cancelled");
         if (exitCode !== 0 || !shown) throw new Error("Sign-in did not complete. Start it again.");
-        const result = saveLogin(home, provider, directory);
+        const account = agy && submitted ? await agyAccount(command, memberAgy) : null;
+        if (agy && !account) throw new Error("Antigravity is not signed in. Try again.");
+        if (canSave && !await canSave()) throw new Error("Sign-in expired");
+        if (!this.#attempts.has(id)) throw new Error("This sign-in expired or was cancelled");
+        if (memberAgy && account) saveMemberAgy(home, memberAgy, account.email);
+        const result: LoginResult = agy
+          ? { label: "Antigravity", email: account?.email ?? "", plan: "", outcome: "refreshed" }
+          : saveLogin(home, provider, directory);
         attempt.state = { status: "done", result };
-        this.changed(home);
+        if (!canSave) this.changed(home);
       } catch (error) {
-        const message = error instanceof Error ? error.message : "Sign-in failed";
+        const message = !canSave && error instanceof Error ? error.message : "Sign-in failed";
         attempt.state = { status: "error", error: message };
         if (!shown) {
           prompt.reject(new Error(message));

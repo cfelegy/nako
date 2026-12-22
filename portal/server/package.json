@@ -3,15 +3,20 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "tsc --noEmit && tsc --noEmit -p store && bun test chat.test.ts chat-refs.test.ts parity/routes.test.ts store/store.test.ts transcript/parity/parity.test.ts voice/voice.test.ts auth/push.test.ts auth/register.test.ts prs/prs.test.ts machine/machine.test.ts overview/parity/parity.test.ts hub/status.test.ts hub/parity/link.test.ts routes/parity/sessions.test.ts routes/parity/writes.test.ts routes/parity/messages.test.ts routes/parity/owner.test.ts hub/parity/parity.test.ts routes/parity/parity.test.ts routes/parity/misc.test.ts routes/parity/changes.test.ts routes/parity/files.test.ts"
+    "typecheck": "tsc --noEmit",
+    "lint": "cd ../.. && oxlint --deny-warnings agent/bin portal/server/gateway portal/server/contracts.ts portal/server/contracts portal/server/generate-contracts.ts",
+    "check": "bun generate-contracts.ts --check && bun run typecheck && bun run lint && bun test"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "elysia": "1.4.32",
     "ws": "8.22.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",
     "@types/ws": "^8.18.2",
+    "oxlint": "1.95.0",
     "typescript": "7.0.2"
   }
 }

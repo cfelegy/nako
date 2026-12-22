@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { openDatabase } from "../src/db/database.ts";
 import { SessionStore } from "../src/db/sessions.ts";
-import { lastThreadReply, projectThread, readThreadPage, readThreadStatus } from "../src/transports/thread-page.ts";
-import { forApp, openedMessages } from "../../portal/server/transcript/transcript.ts";
+import { projectThread, readThreadPage, readThreadStatus } from "../src/transcript/thread-page.ts";
+import { forApp, openedMessages } from "../src/transcript/transcript.ts";
 
 test("bounded raw pages reconstruct a Notifications transcript across sparse ids and a tool-heavy turn", async () => {
   const db = await openDatabase(":memory:");
@@ -51,9 +51,6 @@ test("bounded raw pages reconstruct a Notifications transcript across sparse ids
       { name: "read", context: "second", result: "second result" },
     ]);
     expect(status.messages.filter(m => m.role !== "tool").map(m => m.text)).toEqual(["Original question", "Working", "More work", "Done"]);
-    expect(await lastThreadReply(store, session.id)).toBe(""); // Last projected row is the private notice.
-    await append("assistant", "New reply <signoff>new line</signoff>");
-    expect(await lastThreadReply(store, session.id)).toBe("New reply <signoff>new line</signoff>");
   } finally {
     await db.close();
   }
@@ -72,6 +69,23 @@ test("a finished reply stays marked final when an unsolicited update follows it"
     await append("assistant", "Progress update");
     const { messages } = await readThreadPage(store, session, null, null);
     expect(messages.filter(m => m.ended).map(m => m.text)).toEqual(["Extending the backfill", "Progress update"]);
+  } finally {
+    await db.close();
+  }
+});
+
+test("paging through a handoff never includes another member's history on the same chat id", async () => {
+  const db = await openDatabase(":memory:");
+  try {
+    const store = new SessionStore(db);
+    const chat = { source: "portal", chatId: "same", userId: "member" };
+    const parent = await store.createSession({ ...chat, accountId: "first" });
+    await store.appendMessage({ sessionId: parent.id, role: "user", content: "Private question" });
+    const continued = (await store.handOff(parent.id))!;
+    const crossed = await store.createSession({ ...chat, accountId: "second", parentSessionId: parent.id });
+    await store.appendMessage({ sessionId: crossed.id, role: "user", content: "Other question" });
+    expect((await readThreadPage(store, continued, null, null)).messages.map(m => m.text)).toEqual(["Private question"]);
+    expect((await readThreadPage(store, crossed, null, null)).messages.map(m => m.text)).toEqual(["Other question"]);
   } finally {
     await db.close();
   }

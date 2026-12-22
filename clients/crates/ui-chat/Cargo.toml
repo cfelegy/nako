@@ -1,0 +1,22 @@
+[package]
+name = "nako-client-ui-chat"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+nako-client-backend-types = { path = "../backend-types" }
+nako-client-links = { path = "../links" }
+nako-client-model = { path = "../model" }
+nako-client-state = { path = "../state" }
+nako-client-ui-common = { path = "../ui-common" }
+nako-client-ui-files = { path = "../ui-files" }
+nako-rune-ui.workspace = true
+chrono = { workspace = true, features = ["clock", "std"] }
+rune.workspace = true
+rune-kit.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+chrono = { workspace = true, features = ["wasmbind"] }

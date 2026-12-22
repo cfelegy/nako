@@ -1,0 +1,68 @@
+[package]
+name = "nako-client-core"
+version = "0.1.0-canary.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+nako-client-api = { path = "../crates/api" }
+nako-client-audio = { path = "../crates/audio" }
+nako-client-auth = { path = "../crates/auth" }
+nako-client-backend = { path = "../crates/backend" }
+nako-client-backend-types = { path = "../crates/backend-types" }
+nako-client-config = { path = "../crates/config" }
+nako-client-contracts = { path = "../crates/contracts" }
+nako-client-demo = { path = "../crates/demo" }
+nako-client-events = { path = "../crates/events" }
+nako-client-links = { path = "../crates/links" }
+nako-client-model = { path = "../crates/model" }
+nako-client-preview = { path = "../crates/preview" }
+nako-client-state = { path = "../crates/state" }
+nako-client-ui-chat = { path = "../crates/ui-chat" }
+nako-client-ui-common = { path = "../crates/ui-common" }
+nako-client-ui-composer = { path = "../crates/ui-composer" }
+nako-client-ui-desktops = { path = "../crates/ui-desktops" }
+nako-client-ui-dialogs = { path = "../crates/ui-dialogs" }
+nako-client-ui-docs = { path = "../crates/ui-docs" }
+nako-client-ui-files = { path = "../crates/ui-files" }
+nako-client-ui-settings = { path = "../crates/ui-settings" }
+nako-client-ui-settings-access = { path = "../crates/ui-settings-access" }
+nako-client-ui-settings-observability = { path = "../crates/ui-settings-observability" }
+nako-client-ui-sidebar = { path = "../crates/ui-sidebar" }
+nako-rune-ui.workspace = true
+rune = { workspace = true, features = ["accessibility", "embedded-fonts", "metal-backend", "macos-media", "windows-media", "png", "jpeg", "gif", "webp", "svg", "uber-shaders", "layer-effects", "retained-paint", "partial-damage", "cpu-boot", "desktop-shell", "text-edit", "text-selection", "virtual-list", "animated", "svg-raster", "wgsl-compiler", "metal-wgsl-compiler", "macos-standard-menus", "spellcheck", "devtools"] }
+rune-kit.workspace = true
+
+tokio = { workspace = true, features = ["sync"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+nako-client-updater = { path = "../crates/updater" }
+tokio = { workspace = true, features = ["fs", "rt-multi-thread", "macros", "time"] }
+
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))'.dependencies]
+rune = { workspace = true, features = ["native-file-dialog"] }
+rune-notify.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rune = { workspace = true, features = ["dbus", "wayland-csd-frame", "wayland-csd-title", "x11"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rune = { workspace = true, features = ["webgl", "web-video", "web-browser"] }
+wasm-bindgen.workspace = true
+web-sys.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+crc32fast.workspace = true
+futures-util.workspace = true
+image.workspace = true
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net", "io-util"] }
+tokio-tungstenite.workspace = true
+zip.workspace = true

@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Nako Passkeys</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <svg aria-hidden="true" class="hidden">
+      <defs>
+        <!-- Lucide KeyRound, as used in Portal. See LICENSE-lucide. -->
+        <g id="key-round">
+          <path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/>
+          <circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/>
+        </g>
+      </defs>
+    </svg>
+    <header class="top">
+      <img src="icons/icon-128.png" alt="" width="32" height="32" />
+      <span class="title">Nako Passkeys</span>
+      <button id="toggle-all-btn" class="link hidden" type="button"></button>
+    </header>
+
+    <main id="view-setup" class="panel hidden">
+      <label class="field">
+        <span>Portal URL</span>
+        <input id="portal-input" type="url" placeholder="https://nako.example.com" autocomplete="off" spellcheck="false" />
+      </label>
+      <div class="row">
+        <button id="connect-btn" class="btn primary" type="button">Connect</button>
+        <button id="cancel-setup-btn" class="btn hidden" type="button">Cancel</button>
+      </div>
+      <p id="setup-error" role="alert" class="msg error hidden"></p>
+    </main>
+
+    <main id="view-auth" class="panel hidden">
+      <p id="auth-message" class="msg"></p>
+      <div class="row">
+        <button id="signin-btn" class="btn primary" type="button">Open Nako Portal</button>
+        <button id="retry-btn" class="btn" type="button">Retry</button>
+      </div>
+    </main>
+
+    <main id="view-main" class="panel hidden">
+      <h1 id="site-row"></h1>
+      <div id="passkeys-list" class="list hidden"></div>
+      <p id="status-msg" role="status" class="msg hidden"></p>
+
+      <div id="save-row" class="row">
+        <label class="field">
+          <span>Passkey label</span>
+          <input id="label-input" type="text" maxlength="100" placeholder="nako agent" autocomplete="off" />
+        </label>
+        <button id="arm-btn" class="btn" type="button">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg>
+          Save next passkey
+        </button>
+      </div>
+
+      <div id="armed" class="hidden" role="status">
+        <div class="identity">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><use href="#key-round" /></svg>
+          <div>
+            <strong id="armed-title"></strong>
+            <div id="armed-account" class="muted"></div>
+          </div>
+        </div>
+        <p id="armed-note" class="msg"></p>
+        <button id="disarm-btn" class="btn" type="button">Cancel</button>
+      </div>
+    </main>
+
+    <footer id="portal" class="hidden">
+      <span id="dot" class="dot"></span>
+      <span id="portal-host" class="muted"></span>
+      <button id="change-portal-btn" class="link" type="button">Change portal</button>
+    </footer>
+
+    <template id="passkey-row">
+      <div class="pk-row">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><use href="#key-round" /></svg>
+        <div class="pk-info">
+          <div class="pk-acct"></div>
+          <div class="muted"></div>
+        </div>
+        <button class="btn primary" type="button">Sign in</button>
+        <button class="del" type="button">
+          <svg aria-hidden="true" viewBox="0 0 24 24">
+            <path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7" />
+          </svg>
+        </button>
+      </div>
+    </template>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

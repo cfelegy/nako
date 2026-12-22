@@ -84,10 +84,11 @@ function resultResponse(name: string, value: unknown, long: LongResults): Respon
 }
 
 /**
- * Each ACP process gets a private MCP server. A process outlives one turn, so every request is
- * answered by the turn running at that moment; between turns nothing runs.
+ * Each ACP process gets a private MCP server. A process outlives one turn, so tool calls only run
+ * against the turn active at that moment; listing tools also succeeds during session startup and
+ * between turns, when agy inspects the server before session/prompt arrives.
  */
-export function serveAgyTools(currentTurn: () => AgyToolTurn | undefined) {
+export function serveAgyTools(currentTurn: () => AgyToolTurn | undefined, tools: ToolSchemaSpec[]) {
   const token = randomBytes(32).toString("hex");
   const long = new LongResults();
   const listener = Bun.serve({
@@ -95,12 +96,16 @@ export function serveAgyTools(currentTurn: () => AgyToolTurn | undefined) {
     port: 0,
     idleTimeout: 0,
     async fetch(request) {
-      const turn = currentTurn();
-      if (request.headers.get("authorization") !== `Bearer ${token}` || !turn?.host || turn.signal.aborted)
+      if (request.headers.get("authorization") !== `Bearer ${token}`)
         return new Response(null, { status: 403 });
-      const { host, signal } = turn;
-      if (request.method === "GET") return Response.json({ tools: [...host.tools, RESULT_PAGE_TOOL] });
+      const turn = currentTurn();
+      if (request.method === "GET") {
+        const listed = turn && !turn.signal.aborted ? turn.host?.tools : undefined;
+        return Response.json({ tools: [...(listed ?? tools), RESULT_PAGE_TOOL] });
+      }
       if (request.method !== "POST") return new Response(null, { status: 405 });
+      if (!turn?.host || turn.signal.aborted) return new Response(null, { status: 403 });
+      const { host, signal } = turn;
       const { name, arguments: args } = await request.json();
       if (name === RESULT_PAGE_TOOL.name) return long.page(args);
       if (!host.tools.some((tool) => tool.name === name)) return textResponse("Tool unavailable for this turn", true);

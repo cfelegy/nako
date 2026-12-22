@@ -12,6 +12,7 @@ function short(value: unknown): string {
 export type CallDetail = { detail?: string; timeoutS?: number; background?: boolean };
 
 export function callDetail(name: string, args: unknown): CallDetail {
+  if (/^google_(drive|gmail|calendar)_/.test(name)) return {};
   if (!args || typeof args !== "object") return {};
   const a = args as Record<string, unknown>;
   if (name === "tool_call" && Array.isArray(a.calls)) {

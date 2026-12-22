@@ -162,7 +162,6 @@ New-Item -ItemType Directory -Path $Logs -Force | Out-Null
 $Ps = (Get-Process -Id $PID).Path
 $Launchers = @{
   "supervisor" = "& `"$Bun`" `"$Current\agent\bin\nako-bun.ts`" serve --portal-dir `"$HOME\.nako\nako-portal`" --port 8650 *>> `"$Logs\supervisor.log`""
-  # The portal runs on Bun alone, whatever server.json's "front" says.
   "portal" = "& `"$Bun`" `"$Current\portal\server\serve.ts`" `"$PortalConfig`" *>> `"$Logs\portal.log`""
   "update" = "& `"$Ps`" -NoProfile -ExecutionPolicy Bypass -File `"$Current\scripts\install.ps1`" *>> `"$Logs\update.log`""
 }
@@ -201,7 +200,7 @@ if (-not $Old) {
 }
 if ($Old -and $PortalNew) {
   Start-ScheduledTask -TaskName "nako-portal"
-  # A running agent only finds a portal when it starts; an update above already restarted it.
+  # Restart to pick up the new Portal configuration unless the update already restarted the gateway.
   if ($Old -eq $Dest) { Stop-ScheduledTask -TaskName "nako-supervisor"; Start-ScheduledTask -TaskName "nako-supervisor" }
 }
 

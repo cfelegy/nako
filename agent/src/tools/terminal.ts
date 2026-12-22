@@ -8,7 +8,8 @@ import type { SkillsStore } from "../skills/store.ts";
 import { searchedSkill } from "./skill-search.ts";
 import { standaloneWatch, waitingOn } from "./waiting.ts";
 import { defineTool, type RegisteredTool } from "./registry.ts";
-import { bashPath, expandPath, headTail, scratchDir, spill, which } from "./shared.ts";
+import { bashPath, expandPath, headTail, scratchDir, spill, watchJob, which } from "./shared.ts";
+import { redactLogin, workEnvironment } from "./work-env.ts";
 
 const INLINE_LIMIT = 50_000;
 /** The longest a foreground command, or one wait on a background one, may hold a turn. */
@@ -19,6 +20,8 @@ const SHELL_NOISE = new Set(["_", "SHLVL", "PWD", "OLDPWD", "NAKO_TERM_STATE"]);
 type ShellState = { cwd: string; env: Record<string, string> };
 
 type BackgroundProcess = {
+  scope?: string;
+  secrets: string[];
   id: string;
   sessionId: string;
   command: string;
@@ -35,7 +38,7 @@ type BackgroundProcess = {
 };
 
 /** A background process started with notify=true ended on its own; `text` is what its chat should be told. */
-export type ProcessExit = { sessionId: string; processId: string; profile: string; platform?: string; chatId?: string; text: string };
+export type ProcessExit = { sessionId: string; processId: string; accountId: string; platform?: string; chatId?: string; text: string; coworkerOrigin?: string };
 
 const NOTICE_OUTPUT_LIMIT = 4_000;
 
@@ -69,7 +72,7 @@ async function pump(stream: ReadableStream<Uint8Array> | null | undefined, onTex
  * directory and exported environment between foreground commands.
  */
 export class TerminalManager {
-  readonly #profileHome: string;
+  readonly #rootHome: string;
   readonly #vault: SecretsVault | undefined;
   readonly #defaultCwd: string | undefined;
   readonly #shells = new Map<string, ShellState>();
@@ -77,22 +80,24 @@ export class TerminalManager {
   readonly #onExit: ((exit: ProcessExit) => void) | undefined;
   #nextId = 1;
 
-  constructor(options: { profileHome: string; vault?: SecretsVault; defaultCwd?: string; onExit?: (exit: ProcessExit) => void }) {
+  constructor(options: { rootHome: string; vault?: SecretsVault; defaultCwd?: string; onExit?: (exit: ProcessExit) => void }) {
     this.#onExit = options.onExit;
-    this.#profileHome = options.profileHome;
+    this.#rootHome = options.rootHome;
     this.#vault = options.vault;
     this.#defaultCwd = options.defaultCwd;
   }
 
-  redact(text: string): string {
+  redact(text: string, secrets: string[] = []): string {
+    text = redactLogin(text, secrets);
     return this.#vault ? this.#vault.redact(text) : text;
   }
 
   shell(ctx: ToolContext): ShellState {
-    let state = this.#shells.get(ctx.sessionId);
+    const key = ctx.work ? `${ctx.sessionId}:${ctx.work.scope}` : ctx.sessionId;
+    let state = this.#shells.get(key);
     if (!state) {
       state = { cwd: this.#defaultCwd ?? ctx.cwd, env: baseEnv() };
-      this.#shells.set(ctx.sessionId, state);
+      this.#shells.set(key, state);
     }
     return state;
   }
@@ -105,19 +110,21 @@ export class TerminalManager {
     const state = this.shell(ctx);
     const cwd = options.workdir ? expandPath(options.workdir, state.cwd) : state.cwd;
     if (!existsSync(cwd) || !statSync(cwd).isDirectory()) return { error: `Working directory not found: ${cwd}` };
+    const { env, secrets, injected } = await workEnvironment(ctx, state.env);
+    const unset = injected.length ? `unset ${injected.join(" ")}; ` : "";
     // The EXIT trap records cwd and env even when the command itself calls `exit`.
-    const script = `trap '__nako_s=$?; pwd -P > "$NAKO_TERM_STATE/cwd"; env -0 > "$NAKO_TERM_STATE/env"; exit $__nako_s' EXIT\n${command}`;
+    const script = `trap '__nako_s=$?; pwd -P > "$NAKO_TERM_STATE/cwd"; ${unset}env -0 > "$NAKO_TERM_STATE/env"; exit $__nako_s' EXIT\n${command}`;
     const argv = which("setsid") ? ["setsid", "bash", "-c", script] : [bashPath(), "-c", script];
-    const stateDir = mkdtempSync(join(scratchDir(this.#profileHome), "term-"));
+    const stateDir = mkdtempSync(join(scratchDir(this.#rootHome), "term-"));
     const proc = Bun.spawn(argv, {
       cwd,
       env: {
-        ...state.env,
+        ...env,
         "NAKO_TERM_STATE": stateDir,
         "NAKO_SESSION_ID": ctx.sessionId,
         HERMES_SESSION_ID: ctx.sessionId,
-        "NAKO_HOME": this.#profileHome,
-        HERMES_HOME: this.#profileHome,
+        "NAKO_HOME": this.#rootHome,
+        HERMES_HOME: this.#rootHome,
       },
       stdin: "ignore",
       stdout: "pipe",
@@ -133,6 +140,7 @@ export class TerminalManager {
       killTree(proc);
     }, options.timeoutS * 1000);
     const abort = () => killTree(proc);
+    watchJob(ctx.checkJob, abort, proc.exited);
     ctx.signal?.addEventListener("abort", abort, { once: true });
     try {
       await Promise.all([pump(proc.stdout, append), pump(proc.stderr, append), proc.exited]);
@@ -145,17 +153,19 @@ export class TerminalManager {
         const newCwd = readFileSync(join(stateDir, "cwd"), "utf8").trim();
         if (newCwd) state.cwd = newCwd;
       }
-      state.env = parseEnvDump(readFileSync(join(stateDir, "env"), "utf8"));
+      const next = parseEnvDump(readFileSync(join(stateDir, "env"), "utf8"));
+      for (const key of injected) if (state.env[key] !== undefined) next[key] = state.env[key];
+      state.env = next;
     } catch {
       // The shell was killed before its EXIT trap ran; keep the previous state.
     } finally {
       rmSync(stateDir, { recursive: true, force: true });
     }
 
-    const clean = this.redact(output);
+    const clean = this.redact(output, secrets);
     const result: Record<string, unknown> = { exit_code: timedOut ? 124 : proc.exitCode, cwd: state.cwd };
     if (clean.length > INLINE_LIMIT) {
-      const path = spill(this.#profileHome, "terminal", clean);
+      const path = spill(this.#rootHome, "terminal", clean);
       result.output = headTail(clean, INLINE_LIMIT, `\n[full output saved to ${path}]`).text;
       result.output_file = path;
     } else {
@@ -165,12 +175,13 @@ export class TerminalManager {
     return result;
   }
 
-  startBackground(ctx: ToolContext, command: string, options: { workdir?: string; pty: boolean; notify?: boolean }): BackgroundProcess {
+  async startBackground(ctx: ToolContext, command: string, options: { workdir?: string; pty: boolean; notify?: boolean }): Promise<BackgroundProcess> {
     const state = this.shell(ctx);
     const cwd = options.workdir ? expandPath(options.workdir, state.cwd) : state.cwd;
+    const { env, secrets } = await workEnvironment(ctx, state.env);
     const id = `proc_${this.#nextId++}`;
     const argv = which("setsid") && !options.pty ? ["setsid", "bash", "-c", command] : [bashPath(), "-c", command];
-    const entry = { id, sessionId: ctx.sessionId, command, cwd, pty: options.pty, output: "", delivered: 0, startedAt: Date.now(), exitCode: null } as BackgroundProcess;
+    const entry = { id, scope: ctx.work?.scope, secrets, sessionId: ctx.sessionId, command, cwd, pty: options.pty, output: "", delivered: 0, startedAt: Date.now(), exitCode: null } as BackgroundProcess;
     const append = (t: string) => {
       entry.output += t;
       if (entry.output.length > BACKGROUND_BUFFER_LIMIT) {
@@ -183,7 +194,7 @@ export class TerminalManager {
       const decoder = new TextDecoder();
       entry.proc = Bun.spawn(argv, {
         cwd,
-        env: state.env,
+        env,
         terminal: { cols: 120, rows: 40, data: (_t, data) => append(decoder.decode(data, { stream: true })) },
       });
       const proc = entry.proc;
@@ -191,7 +202,7 @@ export class TerminalManager {
         entry.exitCode = await proc.exited;
       })();
     } else {
-      entry.proc = Bun.spawn(argv, { cwd, env: state.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      entry.proc = Bun.spawn(argv, { cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
       const proc = entry.proc as Subprocess<"pipe", "pipe", "pipe">;
       entry.done = (async () => {
         const [, , code] = await Promise.all([pump(proc.stdout, append), pump(proc.stderr, append), proc.exited]);
@@ -199,11 +210,13 @@ export class TerminalManager {
       })();
     }
     this.#procs.set(id, entry);
+    watchJob(ctx.checkJob, () => this.kill(entry), entry.done);
     if (options.notify) this.armNotice(entry, ctx);
     return entry;
   }
 
   canResume(ctx: ToolContext): boolean {
+    if (ctx.coworkerAccess && !ctx.coworker) return false;
     return Boolean(this.#onExit && ctx.chatId && ["portal", "slack", "discord"].includes(ctx.platform ?? ""));
   }
 
@@ -235,7 +248,7 @@ export class TerminalManager {
       `Command: ${this.redact(entry.command).slice(0, 300)}`,
       output ? `Last output:\n${output}` : "It printed nothing new.",
     ].join("\n") + "]";
-    this.#onExit({ sessionId: entry.sessionId, processId: entry.id, profile: ctx.profileName, platform: ctx.platform, chatId: ctx.chatId, text });
+    this.#onExit({ sessionId: entry.sessionId, processId: entry.id, accountId: ctx.accountId, platform: ctx.platform, chatId: ctx.chatId, text, coworkerOrigin: ctx.coworker?.origin });
   }
 
   get(id: string): BackgroundProcess | undefined {
@@ -246,14 +259,14 @@ export class TerminalManager {
     return [...this.#procs.values()];
   }
 
-  /** Output produced since the last read, with secrets redacted. */
-  takeNew(entry: BackgroundProcess): string {
+  /** Do not return a partial credential even when reading a live job's log. */
+  private readableEnd(entry: BackgroundProcess): number {
     const out = entry.output;
     let end = out.length;
-    if (this.#vault && entry.exitCode === null) {
+    if (entry.exitCode === null) {
       // Hold back a tail that could be the start of a secret still being printed, and never
       // cut through a secret that is already in the buffer, so redaction sees it whole.
-      const secrets = this.#vault.allValues().map((s) => s.value).filter((v) => v.length >= 6);
+      const secrets = [...entry.secrets, ...(this.#vault?.allValues() ?? []).map((s) => s.value).filter((v) => v.length >= 6)];
       const longest = Math.max(0, ...secrets.map((v) => v.length));
       end = Math.max(entry.delivered, out.length - Math.max(0, longest - 1));
       for (const value of secrets) {
@@ -262,9 +275,19 @@ export class TerminalManager {
         }
       }
     }
-    const fresh = out.slice(entry.delivered, end);
+    return end;
+  }
+
+  log(entry: BackgroundProcess): string {
+    return this.redact(entry.output.slice(0, this.readableEnd(entry)), entry.secrets);
+  }
+
+  /** Output produced since the last read, with secrets redacted. */
+  takeNew(entry: BackgroundProcess): string {
+    const end = this.readableEnd(entry);
+    const fresh = entry.output.slice(entry.delivered, end);
     entry.delivered = end;
-    return this.redact(fresh);
+    return this.redact(fresh, entry.secrets);
   }
 
   write(entry: BackgroundProcess, data: string): void {
@@ -333,13 +356,14 @@ export function createTerminalTools(manager: TerminalManager, skills?: SkillsSto
       if (!background && chat && polling && timeout > 30) {
         return { error: "Polling loop not started. Run it with background=true, tell the user it started, and end the turn." };
       }
-      if (background || (chat && standaloneWatch(command))) {
-        const tellChat = notify ?? chat;
-        const entry = manager.startBackground(ctx, command, { workdir, pty, notify: tellChat });
+      const unrouted = ctx.coworkerAccess && !chat;
+      if (background || (chat && standaloneWatch(command)) || (unrouted && timeout > FOREGROUND_LIMIT_S)) {
+        const tellChat = !unrouted && (notify ?? chat);
+        const entry = await manager.startBackground(ctx, command, { workdir, pty, notify: tellChat });
         return { ...describe(entry), notify: tellChat, note: tellChat ? "Job started. Tell the user now; this chat will hear when it exits." : "Job started. Tell the user now; exit notifications are off." };
       }
       if (timeout > FOREGROUND_LIMIT_S) {
-        const entry = manager.startBackground(ctx, command, { workdir, pty, notify: true });
+        const entry = await manager.startBackground(ctx, command, { workdir, pty, notify: true });
         return { ...describe(entry), note: `A foreground command may run ${FOREGROUND_LIMIT_S}s at most, so this one runs in the background. This chat is told when it exits: end the turn instead of waiting on it.` };
       }
       return manager.runForeground(ctx, command, { timeoutS: timeout, workdir });
@@ -357,10 +381,10 @@ export function createTerminalTools(manager: TerminalManager, skills?: SkillsSto
       timeout: z.number().min(0).default(30),
     }),
     execute: async ({ action, session_id, data, timeout }, ctx) => {
-      if (action === "list") return { processes: manager.list().map(describe) };
+      if (action === "list") return { processes: manager.list().filter(p => p.scope === ctx.work?.scope).map(describe) };
       if (!session_id) return { error: `${action} needs session_id` };
       const entry = manager.get(session_id);
-      if (!entry) return { error: `No process ${session_id}` };
+      if (!entry || entry.scope !== ctx.work?.scope) return { error: `No process ${session_id}` };
       switch (action) {
         case "poll":
           return { ...describe(entry), output: manager.takeNew(entry) };

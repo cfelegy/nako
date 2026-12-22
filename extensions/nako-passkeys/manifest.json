@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA9AsMQ4ZhTI22IC+aH/RGuPT74eNzmOfKSzNFLLUXLYx51177RPe+vgVf4rIQblX4mOlRnmm5adnWD65HqKE2+7VpGytMuLXoPYNcDEjzIMibNeURYaw8DNl0tGuUiU5ieGLiEitDSFAzVthFR7XXDuiGw9GL2MEWC/5jozHjQqTh9Ns8x1TP/UFmNo/jIs6RlNlrK0e8E4df5kO2h2rl5F5Gb4mV/4KO8aJdJ93cCTvvgodOj3c/Jv+ub6Oki8DxOMi+VuHdjlI0KCYGCj6UQ44Wf2wsvE+lHThcFt48Q0HSrj0IP9VSNczjHjq5Ht6gLOcq1VDEU1S8MMW2+KBJ7wIDAQAB",
+  "name": "Nako Passkeys",
+  "version": "0.1.0",
+  "description": "Nakopass in Chrome: suggests saved logins, codes and passkeys on sign-in pages, and saves new passkeys.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "Nako Passkeys",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  }
+}

@@ -1,0 +1,31 @@
+--- a/src/options.rs
++++ b/src/options.rs
+@@ -268,2 +268,5 @@
+     pub interactive: bool,
++    /// Read one JSON string per line as literal text, never as a terminal command.
++    #[arg(long, requires = "interactive")]
++    pub interactive_json: bool,
+     /// Send the default system microphone (Rust: PulseAudio/PipeWire on Linux, WASAPI on Windows).
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -150,2 +150,4 @@
+             computer["drawing"] = json!({"supported":["ink","annotations.clear"]});
++        }
++        if self.ink && !opts.interactive_json {
+             context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible labels.");
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -1404,2 +1404,5 @@
+             })?;
++        if self.opts.interactive_json {
++            self.set_overlay_visible(renderer.as_ref(), false).await;
++        }
+         self.terminal_lines(renderer, lines).await
+@@ -1413,2 +1416,7 @@
+         while let Some(line) = lines.recv().await {
++            if self.opts.interactive_json {
++                let text: String = serde_json::from_str(&line?)?;
++                self.event(protocol::text_event(&text)).await?;
++                continue;
++            }
+             match line?.trim() {

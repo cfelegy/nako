@@ -1,14 +1,21 @@
 /** Provider catalog, status for Portal, client construction, and the primary → fallback route chain. */
+import { listMemberAgyModels, memberAgyClient } from "./member-agy.ts";
+import { memberFetch } from "./member-http.ts";
 import { type ClaudeAccountStore, ClaudeCliClient } from "./claude-cli.ts";
+import type { ClaudePool } from "./claude-pool.ts";
+import { type CustomProvider, customSlug, providerSecret } from "./custom.ts";
 import type { AppConfig } from "../config/index.ts";
 import { AnthropicClient, type CredentialSource } from "./anthropic.ts";
 import type { AuthLoader, Credential } from "./auth.ts";
+import { type DiscoveredModel, httpModels } from "./catalog.ts";
 import { AntigravityClient, GeminiClient, listAgyModels } from "./gemini.ts";
 import { type FetchLike, isRetryableProviderError } from "./http.ts";
 import { FIREWORKS_BASE_URL, OPENROUTER_BASE_URL, OpenAIChatClient, OpenAIResponsesClient } from "./openai.ts";
 import type { CompletionRequest, ProviderClient, StreamEvent } from "./types.ts";
 
 export type ModelInfo = { id: string; name: string; contextWindow: number };
+
+export type CatalogModel = ModelInfo & { efforts: string[]; speeds: string[] };
 
 export type ProviderDescriptor = {
   id: string;
@@ -22,6 +29,8 @@ export const DEFAULT_CONTEXT_WINDOW = 200_000;
 const m = (id: string, name: string, contextWindow: number): ModelInfo => ({ id, name, contextWindow });
 
 const CLAUDE_MODELS = [
+  m("claude-opus-5-6", "Claude Opus 5.6", 1_000_000),
+  m("claude-sonnet-5-6", "Claude Sonnet 5.6", 1_000_000),
   m("claude-opus-5-5", "Claude Opus 5.5", 1_000_000),
   m("claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000),
   m("claude-haiku-5-5", "Claude Haiku 5.5", 1_000_000),
@@ -32,6 +41,7 @@ const CLAUDE_MODELS = [
 
 const CODEX_MODELS = [
   m("gpt-6.2-sol", "GPT-6.2 Sol", 500_000),
+  m("gpt-6.3-astra", "GPT-6.3 Astra", 272_000),
   m("gpt-6.2-astra", "GPT-6.2 Astra", 272_000),
   m("gpt-6-sol", "GPT-6 Sol", 400_000),
   m("gpt-6-luna", "GPT-6 Luna", 400_000),
@@ -67,13 +77,63 @@ export function canonicalProviderId(id: string): string {
   return PROVIDERS.find((p) => p.id === lower || p.aliases.includes(lower))?.id ?? lower;
 }
 
+const guessedModels = new Set<string>();
+
+/** Claude Code lists models without their size, so a new Claude model gets the current 1M until it is added above. */
+function guessClaudeWindow(model: string): number {
+  if (/^claude-(3|(opus|sonnet|haiku)-4(-[015])?(-\d{8})?$)/.test(model)) return 200_000;
+  if (!guessedModels.has(model)) {
+    guessedModels.add(model);
+    console.warn(`models: no context window known for ${model}, assuming 1M tokens`);
+  }
+  return 1_000_000;
+}
+
 export function contextWindowFor(model: string): number {
   const base = model.replace(/\[1m\]$/, "");
   for (const provider of PROVIDERS) {
     const hit = provider.models.find((x) => x.id === base);
     if (hit) return hit.contextWindow;
   }
-  return model.endsWith("[1m]") ? 1_000_000 : DEFAULT_CONTEXT_WINDOW;
+  if (model.endsWith("[1m]")) return 1_000_000;
+  return model.startsWith("claude-") ? guessClaudeWindow(model) : DEFAULT_CONTEXT_WINDOW;
+}
+
+// Some catalogs (notably OpenAI's /models) return IDs without capability metadata.
+function defaultEfforts(provider: string, model: string): string[] {
+  const standard = ["low", "medium", "high"];
+  if (provider === "openai" || provider === "openai-codex") return /^(gpt-[56]|o\d)/.test(model) ? standard : [];
+  if (provider === "anthropic" || provider === "claude-subscription") return model.startsWith("claude-haiku-4") ? [] : standard;
+  // Gemini's thinking flag also covers older budget-only models. The adapter sends thinkingLevel.
+  if (provider === "gemini") {
+    if (model.startsWith("gemini-3-pro")) return ["low", "high"];
+    if (/^gemini-4-(neon|hydrogen)/.test(model)) return [...standard, "xhigh"];
+    if (/^gemini-(3\.1-pro|3\.8-flash|4-(carbon|argon))/.test(model)) return standard;
+    if (/^gemini-3(\.[156])?-flash/.test(model)) return ["minimal", ...standard];
+  }
+  return [];
+}
+
+export function catalogModel(provider: string, row: DiscoveredModel): CatalogModel {
+  const builtin = PROVIDERS.find(p => p.id === provider)?.models.find(model => model.id === row.id);
+  return {
+    id: row.id, name: row.name ?? builtin?.name ?? row.id,
+    contextWindow: row.contextWindow ?? builtin?.contextWindow ?? contextWindowFor(row.id),
+    efforts: row.efforts ?? defaultEfforts(provider, row.id), speeds: row.speeds ?? [],
+  };
+}
+
+export function fallbackModels(provider: string): CatalogModel[] {
+  const id = canonicalProviderId(provider);
+  const models = PROVIDERS.find(p => p.id === id)?.models ?? [];
+  return models.map(model => {
+    const row = catalogModel(id, model);
+    if (id === "openai-codex") {
+      if (/^gpt-6\.2-(sol|astra)$/.test(model.id)) row.speeds = ["normal", "fast", "ultrafast"];
+      else if (model.id === "gpt-6.3-astra") row.speeds = ["normal", "fast"];
+    }
+    return row;
+  });
 }
 
 export type ProviderStatus = {
@@ -88,11 +148,26 @@ export type ProviderStatus = {
   models: ModelInfo[];
 };
 
-export type ModelRoute = { provider: string; model: string; client: ProviderClient };
+export type ModelRoute = { provider: string; model: string; client: ProviderClient; contextWindow?: number; serviceTier?: string; checkAccess?: () => Promise<void> };
+
+/** These clients only return completions and tool requests. Other local agent CLIs can act on the host. */
+export function isCompletionOnly({ client }: ModelRoute): boolean {
+  return (client instanceof ClaudeCliClient && client.completionOnly) || client instanceof AnthropicClient || client instanceof OpenAIChatClient || client instanceof OpenAIResponsesClient || client instanceof GeminiClient;
+}
+
+function subscription(provider: string) {
+  return provider === "openai-codex" || provider === "claude-subscription";
+}
+
+export function hasProviderProxy(config: AppConfig, provider: string) {
+  return [config.model, config.fallback_model].some(route => route?.base_url && canonicalProviderId(route.provider ?? "") === provider);
+}
 
 export type RegistryOptions = {
   auth: AuthLoader;
+  secret?: (name: string) => string | null;
   claudeAccountStore?: ClaudeAccountStore;
+  claudePool?: ClaudePool;
   config?: AppConfig;
   fetch?: FetchLike;
   /** Per-provider base URL overrides (tests, proxies). */
@@ -105,23 +180,37 @@ function httpBaseUrl(value: unknown): string | undefined {
 
 export class ProviderRegistry {
   readonly #auth: AuthLoader;
+  readonly #secret: RegistryOptions["secret"];
   readonly claude: ClaudeCliClient;
+  readonly #sharedClaude: ClaudeCliClient;
   #agy: { command: string; client: AntigravityClient } | undefined;
   #config: AppConfig;
   readonly #fetch: FetchLike | undefined;
+  readonly #customFetch: FetchLike;
   readonly #baseUrls: Partial<Record<string, string>>;
 
   constructor(options: RegistryOptions) {
     this.#auth = options.auth;
-    this.claude = new ClaudeCliClient(options.auth, "claude", options.claudeAccountStore);
+    this.#secret = options.secret;
+    this.claude = new ClaudeCliClient(options.auth, "claude", options.claudeAccountStore, options.claudePool);
+    this.#sharedClaude = new ClaudeCliClient(options.auth, "claude", options.claudeAccountStore, this.claude.pool, true);
     this.#config = options.config ?? {};
     this.#fetch = options.fetch;
+    this.#customFetch = options.auth.member ? memberFetch : options.fetch ?? fetch;
     this.#baseUrls = options.baseUrls ?? {};
   }
 
   /** Routes built after this follow the new `model:` and `fallback_model:`. */
   useConfig(config: AppConfig): void {
-    this.#config = config;
+    if (!this.#auth.member) this.#config = config;
+  }
+
+  custom(id: string) {
+    return this.#config.custom_providers?.find(p => p.slug === id);
+  }
+
+  customKey(provider: CustomProvider): string {
+    return provider.key_id ? this.#secret?.(providerSecret(provider)) ?? "" : "";
   }
 
   status(): ProviderStatus[] {
@@ -140,45 +229,86 @@ export class ProviderRegistry {
     });
   }
 
-  /** Model catalog for one provider; agy and OpenRouter are asked live, the rest are pinned. */
-  async listModels(providerId: string): Promise<ModelInfo[]> {
+  /** Live discovery only. Let the caller keep its last good catalog on empty or failed refreshes. */
+  async listModels(providerId: string, draft?: { provider: CustomProvider; apiKey: string }): Promise<CatalogModel[]> {
     const id = canonicalProviderId(providerId);
-    if (id === "antigravity") {
+    const custom = draft?.provider ?? this.custom(id);
+    if (!custom && !PROVIDERS.some(p => p.id === id)) return fallbackModels(id);
+    const baseUrl = this.#baseUrls[id];
+    let models: DiscoveredModel[];
+    if (custom) {
+      const apiKey = draft?.apiKey ?? this.customKey(custom);
+      models = await httpModels(id, this.#auth, this.#customFetch, custom.base_url, apiKey);
+    } else if (id === "antigravity") {
       const cred = this.#auth.peek(id);
       if (cred?.kind !== "cli") return [];
-      return (await listAgyModels(cred.command)).map((x) => m(x.id, x.name, contextWindowFor(x.id)));
+      models = this.#auth.member ? await listMemberAgyModels(this.#auth.rootHome, cred.command) : await listAgyModels(cred.command, 8000);
+    } else if (id === "claude-subscription") {
+      models = await this.claude.listModels();
+    } else {
+      models = await httpModels(id, this.#auth, this.#fetch ?? fetch, baseUrl);
     }
-    if (id === "openrouter") {
-      const res = await (this.#fetch ?? fetch)(`${this.#baseUrls.openrouter ?? OPENROUTER_BASE_URL}/models`).catch(() => null);
-      if (!res?.ok) return [];
-      const body = (await res.json()) as { data?: Array<{ id: string; name?: string; context_length?: number }> };
-      return (body.data ?? []).map((x) => m(x.id, x.name ?? x.id, x.context_length ?? DEFAULT_CONTEXT_WINDOW));
+    return this.#catalogRows(id, models);
+  }
+
+  #catalogRows(id: string, models: DiscoveredModel[]) {
+    const unique = new Map(models.map(row => [row.id, row]));
+    const rows = Array.from(unique.values(), row => catalogModel(id, row));
+    // The CLI can list only the plain model even when it accepts the 1M routing suffix.
+    if (id === "claude-subscription" && rows.length) {
+      for (const alias of fallbackModels(id)) {
+        if (!alias.id.endsWith("[1m]") || unique.has(alias.id)) continue;
+        const plain = unique.get(alias.id.slice(0, -4));
+        rows.push({ ...alias, efforts: plain?.efforts ?? alias.efforts });
+      }
     }
-    return PROVIDERS.find((p) => p.id === id)?.models ?? [];
+    // Nexus Auto is a router alias, not an individual serverless model.
+    if (id === "fireworks" && rows.length && !rows.some(row => row.id === "auto")) rows.unshift(...fallbackModels(id));
+    return rows;
   }
 
   #credentials(provider: string): CredentialSource {
     return { get: () => this.#auth.resolve(provider), refresh: () => this.#auth.refresh(provider) };
   }
 
-  #antigravityClient(): AntigravityClient {
+  #antigravityClient(): ProviderClient {
     const cred = this.#auth.peek("antigravity");
     if (cred?.kind !== "cli") throw new Error("Antigravity CLI (agy) is not installed");
+    if (this.#auth.member) return memberAgyClient(this.#auth.rootHome, cred.command);
     if (this.#agy?.command !== cred.command) {
       void this.#agy?.client.close();
-      this.#agy = { command: cred.command, client: new AntigravityClient({ id: "antigravity", command: cred.command, profileHome: this.#auth.profileHome }) };
+      this.#agy = { command: cred.command, client: new AntigravityClient({ id: "antigravity", command: cred.command, rootHome: this.#auth.rootHome }) };
     }
     return this.#agy.client;
   }
 
-  client(providerId: string, options?: { baseUrl?: string; apiKey?: string }): ProviderClient {
+  #customClient(id: string) {
+    const custom = this.custom(id);
+    if (!custom) throw new Error("This custom provider has been removed");
+    return new OpenAIChatClient({
+      id: custom.slug, baseUrl: custom.base_url,
+      fetch: (input, init) => this.#customFetch(input, { ...init, redirect: "error" }),
+      credentials: { get: async () => ({ kind: "api-key", apiKey: this.customKey(custom), source: "vault" }) },
+    });
+  }
+
+  #checkedProviderId(providerId: string, options?: { baseUrl?: string; apiKey?: string }): string {
     const id = canonicalProviderId(providerId);
+    if (this.#auth.member && ((!this.custom(id) && !PROVIDERS.some(p => p.id === id)) || options?.baseUrl !== undefined || options?.apiKey !== undefined)) {
+      throw new Error("Unsupported member provider");
+    }
+    return id;
+  }
+
+  client(providerId: string, options?: { baseUrl?: string; apiKey?: string }): ProviderClient {
+    const id = this.#checkedProviderId(providerId, options);
+    if (customSlug.test(id)) return this.#customClient(id);
     const baseUrl = options?.baseUrl ?? this.#baseUrls[id];
     const shared = { fetch: this.#fetch, baseUrl };
     switch (id) {
       case "claude-subscription":
-        if (!baseUrl) return this.claude;
-        return new AnthropicClient({ id, ...shared, credentials: this.#credentials(id) });
+        if (baseUrl) throw new Error("A Claude subscription only runs through Claude Code and can't use a base URL");
+        return this.claude;
       case "anthropic":
         return new AnthropicClient({ id, ...shared, credentials: this.#credentials(id) });
       case "openai":
@@ -214,8 +344,54 @@ export class ProviderRegistry {
     return PROVIDERS.find((p) => this.#auth.peek(p.id) !== null)?.id ?? null;
   }
 
-  /** Primary route from `model:` then the `fallback_model:` route, skipping any that can't be built. */
-  routes(): ModelRoute[] {
+  /** An explicit private selection must not silently send the transcript to another provider. */
+  ownerCompletionRoutes(pick: { provider?: string; model?: string }): ModelRoute[] {
+    const routes = this.routes(false).filter(isCompletionOnly);
+    if (!pick.provider && !pick.model) return routes;
+    const provider = canonicalProviderId(pick.provider ?? this.#config.model?.provider ?? "auto");
+    const model = pick.model;
+    if (!model || provider === "auto") return [];
+    const existing = routes.find(route => route.provider === provider);
+    try {
+      const route = { provider, model, client: existing?.client ?? this.client(provider) };
+      return isCompletionOnly(route) ? [route] : [];
+    } catch { return []; }
+  }
+
+  /** Private Portal members never inherit owner subscriptions from the defaults. */
+  completionRoutes(): ModelRoute[] {
+    return this.routes(false).filter(route => !subscription(route.provider) && isCompletionOnly(route));
+  }
+
+  /** Shared presets are exact. Judges may fall back to the explicitly configured owner models. */
+  gatewayCompletionRoutes(selection: {
+    preset?: { provider: string; model: string };
+    judge?: { provider?: string; model?: string };
+  }): ModelRoute[] {
+    if (this.#auth.member) return [];
+    let routes = selection.preset ? [] : this.routes(false);
+    const pick = selection.preset ?? selection.judge;
+    const provider = canonicalProviderId(pick?.provider ?? "");
+    if (provider && provider !== "auto" && pick?.model) {
+      const model = pick.model;
+      const existing = routes.find(route => route.provider === provider && route.model === model);
+      try {
+        const preferred = existing ?? { provider, model, client: this.client(provider) };
+        routes = [preferred, ...routes.filter(route => route !== existing)];
+      } catch { /* Only fall back to configured routes. */ }
+    }
+
+    const result: ModelRoute[] = [];
+    for (const route of routes) {
+      const id = route.provider;
+      if (subscription(id) && (this.#baseUrls[id] || hasProviderProxy(this.#config, id) || !this.#auth.peek(id))) continue;
+      if (id === "claude-subscription") route.client = this.#sharedClaude;
+      if (isCompletionOnly(route)) result.push(route);
+    }
+    return result;
+  }
+
+  routes(allowAuto = true): ModelRoute[] {
     const out: ModelRoute[] = [];
     const primary = this.#config.model;
     const fallback = this.#config.fallback_model;
@@ -224,6 +400,7 @@ export class ProviderRegistry {
       { provider: fallback?.provider, model: fallback?.model, baseUrl: httpBaseUrl(fallback?.base_url), apiKey: undefined },
     ];
     for (const c of candidates) {
+      if (!allowAuto && (!c.provider || c.provider === "auto")) continue;
       if (!c.model) continue;
       const requested = !c.provider || c.provider === "auto" ? this.autoProvider() : c.provider;
       if (!requested) continue;
@@ -264,9 +441,14 @@ export async function* streamWithFallback(
   let lastError: unknown;
   for (const [i, route] of routes.entries()) {
     for (let attempt = 0; ; attempt++) {
+      // Revalidate restricted chats on every dispatch, including retries, fallback and compaction.
+      if (route.checkAccess) await route.checkAccess();
       let started = false;
       try {
-        for await (const event of route.client.stream({ ...req, model: route.model, ...(i === 0 && presetInstructions ? { systemPrompt: [req.systemPrompt, presetInstructions].filter(Boolean).join("\n\n") } : {}) })) {
+        for await (const event of route.client.stream({
+          ...req, model: route.model, serviceTier: route.serviceTier ?? req.serviceTier,
+          ...(i === 0 && presetInstructions ? { systemPrompt: [req.systemPrompt, presetInstructions].filter(Boolean).join("\n\n") } : {}),
+        })) {
           started = true;
           yield { route, event };
         }
@@ -277,6 +459,7 @@ export async function* streamWithFallback(
         // A dropped connection usually clears in a moment, so the same route gets another try first.
         if (error instanceof TypeError && attempt < CONNECTION_RETRY_MS.length) {
           await Bun.sleep(CONNECTION_RETRY_MS[attempt]!);
+          req.signal?.throwIfAborted();
           continue;
         }
         if (i === routes.length - 1) throw error;

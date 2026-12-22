@@ -1,8 +1,8 @@
-/** The small CBOR subset WebAuthn uses, decoded the way the Python portal's cbor.py does. */
+/** Decode the subset of CBOR used by WebAuthn. */
 
 export class CborError extends Error {}
 
-/** A decoded map: Python dict semantics, so 1, 1.0 and true are the same key. */
+/** Boolean and numeric keys compare by numeric value: 1, 1.0 and true are the same key. */
 export class CborMap {
   readonly entries = new Map<string, unknown>();
   get(key: unknown) {

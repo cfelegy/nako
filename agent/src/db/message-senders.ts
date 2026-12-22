@@ -11,10 +11,10 @@ const OWNER_SOURCES = new Set(["portal", "desktop", "local", "cli", "tui", "ones
 const RULES: Array<[RegExp, (m: RegExpMatchArray) => MessageSender]> = [
   [/^\[From another thread, not typed by the user: "[^"\n]*" \(session ([\w.-]{1,120})\)\]/, (m) => ({ type: "thread", id: m[1]! })],
   [/^\[Cron delivery: ([^\]\n]+)\]/, (m) => ({ type: "cron", id: m[1]!.trim() })],
-  [/^(?:\[Quill\] )?\[(?:IMPORTANT: )?Background process (\S+?)(?: |\.)/, (m) => ({ type: "process", id: m[1]! })],
+  [/^(?:\[[^\]\n]+\] )?\[(?:IMPORTANT: )?Background process (\S+?)(?: |\.)/, (m) => ({ type: "process", id: m[1]! })],
   [/^\[IMPORTANT: \d+ background (?:processes|subagent delegations) completed/, () => ({ type: "process", id: null })],
   [/^\[ASYNC DELEGATION (?:BATCH )?COMPLETE — (\S+?)\]/, (m) => ({ type: "process", id: m[1]! })],
-  [/^\[review follow-up watcher, not Quill\]/, () => ({ type: "process", id: "review-followups" })],
+  [/^\[review follow-up watcher, not [^\]\n]+\]/, () => ({ type: "process", id: "review-followups" })],
   [/^\[(?:Nako restarted while|System: |Note: model was just switched|CONTEXT COMPACTION|Resumed by the coordinating|Interrupted and resumed|Your active task list was pre)/, () => ({ type: "agent", id: null })],
   [/^\[Slack: from <@(\w+)>/, (m) => ({ type: "user", id: m[1]! })],
   [/^\[[^\]\n|]+ \| Slack user <@(\w+)>/, (m) => ({ type: "user", id: m[1]! })],

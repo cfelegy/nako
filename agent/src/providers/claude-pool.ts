@@ -5,7 +5,8 @@ type Limit = { kind?: string; percent?: number; resets_at?: string; scope?: { mo
 type Limits = { limits?: Limit[] } & Record<string, unknown>;
 
 // Account-wide limits get the names the usage page knows; anything else keeps its raw name.
-const LIMIT_LABELS: Record<string, string> = { session: "Current session", weekly_all: "Current week", five_hour: "Current session", seven_day: "Current week" };
+const LIMIT_LABELS: Record<string, string> = { session: "Current session", weekly_all: "Current week", weekly_scoped: "Current week", five_hour: "Current session",
+  seven_day: "Current week", seven_day_opus: "Current week", seven_day_sonnet: "Current week" };
 
 export function usageWindows(raw: Limits): UsageWindow[] {
   const windows: UsageWindow[] = [];

@@ -1,12 +1,6 @@
 node_modules/
 dist/
-desktop/node_modules/
-desktop/dist/
-android/.gradle/
-android/.kotlin/
-android/build/
-android/app/build/
-android/local.properties
+portal/web-dist/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal

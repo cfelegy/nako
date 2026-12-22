@@ -23,15 +23,16 @@ export type SkillViewResult = SkillSummary & {
   linkedFiles: string[];
 };
 
-const SKILL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const SKILL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
-function parseFrontmatter(content: string): { name?: string; description?: string } {
+export function parseFrontmatter(content: string): { name?: string; description?: string; body?: string } {
   const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content);
   if (!match) return {};
   try {
     const parsed = YAML.parse(match[1] ?? "") as Record<string, unknown> | null;
     if (!parsed || typeof parsed !== "object") return {};
     return {
+      body: content.slice(match[0].length).trim(),
       name: typeof parsed.name === "string" ? parsed.name : undefined,
       description: typeof parsed.description === "string" ? parsed.description : undefined,
     };
@@ -56,8 +57,8 @@ function collectRelativeFiles(baseDir: string, currentDir = baseDir, out: string
 export class SkillsStore {
   readonly #skillsDir: string;
 
-  constructor(profileHome: string) {
-    this.#skillsDir = join(profileHome, "skills");
+  constructor(rootHome: string) {
+    this.#skillsDir = join(rootHome, "skills");
     mkdirSync(this.#skillsDir, { recursive: true, mode: 0o700 });
   }
 

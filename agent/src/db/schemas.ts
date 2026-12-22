@@ -28,11 +28,14 @@ export const SessionRowSchema = z.object({
   last_activity_at: z.coerce.number().nullable(),
   last_activity_description: z.string().nullable().default(null),
   git_branch: z.string().nullable().default(null),
-  profile_name: z.string().nullable(),
+  account_id: z.string(),
   archived: z.coerce.number(),
   auto_archived: z.coerce.number().default(0),
   pinned: z.coerce.number(),
   hidden: z.coerce.number(),
+  temporary: z.coerce.number().default(0),
+  snoozed_until: z.coerce.number().nullable().default(null),
+  woke_at: z.coerce.number().nullable().default(null),
 });
 
 export type SessionRow = z.infer<typeof SessionRowSchema>;
@@ -89,7 +92,7 @@ export type KvRow = z.infer<typeof KvRowSchema>;
 export const TurnTraceRowSchema = z.object({
   id: z.coerce.number(),
   session_id: z.string(),
-  profile: z.string(),
+  account_id: z.string(),
   source: z.string(),
   started_by: z.string().nullable(),
   started_at: z.coerce.number(),
@@ -141,13 +144,54 @@ export const ReplyVoteRowSchema = z.object({
 
 export type ReplyVoteRow = z.infer<typeof ReplyVoteRowSchema>;
 
+export interface ChatGroupRow {
+  id: string;
+  name: string;
+  color: string;
+  goal: string;
+  lead_session: string | null;
+  created_at: number;
+}
+
+export interface ChatGroupMemberRow {
+  chat: string;
+  group_id: string;
+}
+
+export interface ChatThreadMetaRow {
+  chat: string;
+  task_state: string | null;
+  summary: string;
+  links_json: string;
+  updated_at: number;
+}
+
+export interface SessionPrRow {
+  session: string;
+  repo: string;
+  number: number;
+  url: string;
+  title: string;
+  branch: string;
+  base: string;
+  state: string;
+  linked_at: number;
+}
+
 export interface Database {
-  sessions: SessionRow;
+  // Keep the physical columns used by a retiring gateway during handover.
+  sessions: SessionRow & { profile_name: Generated<string | null> };
   messages: Omit<MessageRow, "id"> & { id: Generated<number> };
   portal_cache_usage: { profile_name: string; provider: string; recorded_at: number; input_tokens: number; cache_read_tokens: number };
   session_model_usage: SessionUsageRow;
   kv: KvRow;
-  turn_traces: Omit<TurnTraceRow, "id"> & { id: Generated<number> };
+  owner_requests: {
+    id: string; session_id: string; origin: string; requester: string; place: string; ask: string;
+    created: number; expires: number | null; decision: string | null; response: string | null; answered: number | null;
+    handback: string | null;
+    delivery: "private" | "direct" | "compose" | "composing" | "notice" | "notifying" | "result" | "queued" | "sending" | "sent" | "blocked" | "uncertain" | null; attempt: number | null;
+  };
+  turn_traces: Omit<TurnTraceRow, "id" | "account_id"> & { id: Generated<number>; profile: string };
   turn_spans: TurnSpanRow;
   reply_messages: { platform: string; channel: string; message_id: string; session_id: string; row_id: number | null };
   reply_votes: ReplyVoteRow;
@@ -158,4 +202,8 @@ export interface Database {
     /** 1 when the row was rebuilt from platform history rather than logged as it happened. */
     backfilled: Generated<number>;
   };
+  chat_groups: ChatGroupRow;
+  chat_group_members: ChatGroupMemberRow;
+  chat_thread_meta: ChatThreadMetaRow;
+  session_prs: SessionPrRow;
 }

@@ -1,18 +1,13 @@
 /**
- * Stable chat-identity resolution for Portal persistence (`chat_groups.lead_session`, `session_prs`).
- *
- * Anything in portal.db that means "this chat" is stored by `sessions.chat_id` so thread handoffs
- * never leave stale links behind. At the HTTP boundary, callers still pass and receive live session
- * ids: writes convert session -> chat, and reads batch-resolve chat -> live session.
- *
- * `session -> chat` is immutable once known and cached in memory. `chat -> live session` is never
- * cached across requests: list/overview routes pass the fresh `(id, chat)` rows they already read,
- * and only unlisted refs (such as an archived lead) ask the gateway in one batched call.
+ * Store group leads and PR links in agent state by stable chat id so they survive handoffs.
+ * HTTP callers use session ids. A session's chat is fixed, but the live session for a chat can
+ * change. Prefer rows from this request, then ask the gateway for any missing sessions. Use the
+ * last known session only for unresolved refs, including when the gateway is offline.
  */
-import { LinkConnectionError } from "../../agent/src/transports/portal-peer.ts";
+import type { Group, PortalState, SessionPr } from "../../agent/src/state.ts";
+import { LinkConnectionError } from "../protocol/portal-peer.ts";
 import type { BackendMethod } from "./hub/api.ts";
-import { PyValueError } from "./pyjson.ts";
-import type { Group, SessionPr, Store } from "./store/store.ts";
+import { BadRequestError } from "./errors.ts";
 
 export type ChatRefMethod = Extract<BackendMethod, "chat_of" | "chats_of" | "session_of" | "sessions_of">;
 
@@ -22,7 +17,7 @@ export type ChatRefSource = {
 };
 
 function isMissingMethod(error: unknown): boolean {
-  return (error instanceof PyValueError && error.message.startsWith("no such call:"))
+  return (error instanceof BadRequestError && error.message.startsWith("no such call:"))
     || (error instanceof Error && /^no (?:such call|backend)/.test(error.message));
 }
 
@@ -54,7 +49,7 @@ export class ChatRefs {
     this.#source = source;
   }
 
-  /** Forget cached mappings (called on reconnect, profile switch or backend switch). */
+  /** Forget cached mappings (called on reconnect or backend switch). */
   clear(): void {
     this.#sessionToChat.clear();
     this.#chatToSession.clear();
@@ -63,7 +58,7 @@ export class ChatRefs {
     this.#batchSessions = null;
   }
 
-  /** Record an immutable `(session, chat)` pair learned from a live read. */
+  /** Cache the session's chat and the last session seen for that chat. */
   remember(session: string, chat: string): void {
     if (!session || !chat) return;
     this.#sessionToChat.set(session, chat);
@@ -72,8 +67,7 @@ export class ChatRefs {
   }
 
   /**
-   * Observe already-fetched rows (from `hub.sessions()` or `groupThreads()`), warming the
-   * immutable `session -> chat` cache and returning a fresh `chat -> live session` map for this request.
+   * Cache both directions and return the first session seen for each chat in these rows.
    */
   observe(rows: Iterable<unknown>): Map<string, string> {
     const known = new Map<string, string>();
@@ -112,7 +106,7 @@ export class ChatRefs {
     }
   }
 
-  /** Batch-convert session ids to their stable `chat_id`s in one backend call. */
+  /** Batch uncached lookups when supported, otherwise resolve sessions individually. */
   async toChats(refs: readonly string[]): Promise<Map<string, string>> {
     const out = new Map<string, string>();
     const missing: string[] = [];
@@ -147,8 +141,7 @@ export class ChatRefs {
   }
 
   /**
-   * Batch-resolve stored chat refs (stable `chat_id`s, or unmigrated legacy session ids) to their
-   * current live session ids. Fresh request-local `known` entries resolve with zero backend calls.
+   * Resolve stable chat ids or legacy session ids. Entries in `known` need no gateway call.
    */
   async toSessions(
     refs: readonly (string | null | undefined)[],
@@ -250,23 +243,23 @@ export class ChatRefs {
   }
 
   /** Explicit PR links attached to a chat, accepting either a live or handed-off session id. */
-  async prsForSession(store: Store, session: string, known?: ReadonlyMap<string, string>): Promise<SessionPr[]> {
-    if (!store.hasSessionPrs()) return [];
+  async prsForSession(portalState: PortalState, session: string, known?: ReadonlyMap<string, string>): Promise<SessionPr[]> {
+    if (!(await portalState.hasSessionPrs())) return [];
     const chat = await this.toChat(session);
     const keys = chat && chat !== session ? [chat, session] : [session];
-    const rows = store.sessionPrsForKeys(keys);
+    const rows = await portalState.sessionPrsForKeys(keys);
     if (rows.length === 0) return [];
     const live = chat ? ((await this.toSession(chat, known)) ?? session) : session;
     return rows.map((row) => (row.session === live ? row : { ...row, session: live }));
   }
 
   /** Idempotently rewrite legacy session-id rows in `chat_groups` and `session_prs` to stable `chat_id`s. */
-  async migrate(store: Store): Promise<{ groups: number; prs: number }> {
-    const refs = store.storedChatRefs();
+  async migrate(portalState: PortalState): Promise<{ groups: number; prs: number }> {
+    const refs = await portalState.storedChatRefs();
     if (refs.length === 0) return { groups: 0, prs: 0 };
     const mapped = await this.toChats(refs);
     if (mapped.size === 0) return { groups: 0, prs: 0 };
-    return store.migrateChatRefs(mapped);
+    return portalState.migrateChatRefs(mapped);
   }
 }
 

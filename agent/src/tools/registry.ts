@@ -1,8 +1,13 @@
 import { z } from "zod";
 import type { ContentPart, ToolContext, ToolDefinition, ToolSchemaSpec } from "../providers/types.ts";
 
-/** A tool as the registry holds it. `jsonSchema` overrides the Zod-derived schema (MCP tools ship their own). */
-export type RegisteredTool = ToolDefinition & { jsonSchema?: Record<string, unknown> };
+type ToolMetadata = {
+  /** Overrides the Zod-derived schema (MCP tools ship their own). */
+  jsonSchema?: Record<string, unknown>;
+  /** Deferred service schemas need not connect until discovery or use. */
+  loadMetadata?: () => Promise<Pick<ToolSchemaSpec, "description" | "inputSchema"> | undefined>;
+};
+export type RegisteredTool = ToolDefinition & ToolMetadata;
 
 /** A tool result that carries content parts (images) instead of plain JSON. */
 export type ContentResult = { content: ContentPart[] };
@@ -18,7 +23,7 @@ export function isContentResult(value: unknown): value is ContentResult {
   );
 }
 
-export function defineTool<T extends z.ZodType>(def: ToolDefinition<T> & { jsonSchema?: Record<string, unknown> }): RegisteredTool {
+export function defineTool<T extends z.ZodType>(def: ToolDefinition<T> & ToolMetadata): RegisteredTool {
   return def as unknown as RegisteredTool;
 }
 
@@ -150,11 +155,17 @@ export class ToolRegistry {
     return [...eager, ...this.#metaTools().map(tool => this.spec(tool))];
   }
 
-  search(query: string, limit = 5): RegisteredTool[] {
+  async #resolve(tool?: RegisteredTool): Promise<RegisteredTool | undefined> {
+    if (!tool?.loadMetadata) return tool;
+    const metadata = await tool.loadMetadata().catch(() => undefined);
+    if (metadata) return { ...tool, description: metadata.description, jsonSchema: metadata.inputSchema };
+  }
+
+  search(query: string, limit = 5, candidates = this.list({ deferred: true })): RegisteredTool[] {
     const words = query.toLowerCase().replaceAll(/[_-]+/g, " ").split(/\s+/).filter(Boolean);
     if (words.length === 0) return [];
     const scored: Array<{ tool: RegisteredTool; score: number }> = [];
-    for (const tool of this.list({ deferred: true })) {
+    for (const tool of candidates) {
       const name = tool.name.toLowerCase().replaceAll(/[_-]+/g, " ");
       const haystack = `${name} ${tool.description.toLowerCase()} ${(tool.source ?? "").toLowerCase()}`;
       const matched = words.filter((w) => haystack.includes(w));
@@ -175,7 +186,11 @@ export class ToolRegistry {
    * invalid input and execution failures come back as `{ error }` for the model to read.
    */
   async call(name: string, args: unknown, ctx: ToolContext): Promise<unknown> {
-    const tool = this.#tools.get(name);
+    // Includes nested calls from tool_call and persistent code workers.
+    try { await ctx.checkAccess?.(); } catch { return { error: "Chat unavailable" }; }
+    if (ctx.disabledTools?.has(name)) return { error: `Unknown tool "${name}"` };
+    const registered = this.#tools.get(name);
+    const tool = registered?.loadMetadata ? await this.#resolve(registered) : registered;
     if (!tool) return { error: `Unknown tool "${name}"` };
     const coerced = coerceArgs(args ?? {}, this.jsonSchema(tool));
     const parsed = tool.parameters.safeParse(coerced);
@@ -200,12 +215,14 @@ export class ToolRegistry {
           queries: z.array(z.string()).min(1),
           limit: z.number().int().min(1).max(50).default(5),
         }),
-        execute: async ({ queries, limit }) => ({
-          results: queries.map((query) => ({
+        execute: async ({ queries, limit }) => {
+          const loaded = await Promise.all(this.list({ deferred: true }).map(tool => this.#resolve(tool)));
+          const candidates = loaded.filter(tool => tool !== undefined);
+          return { results: queries.map(query => ({
             query,
-            tools: this.search(query, limit).map((t) => ({ name: t.name, description: firstLine(t.description) })),
-          })),
-        }),
+            tools: this.search(query, limit, candidates).map(t => ({ name: t.name, description: firstLine(t.description) })),
+          })) };
+        },
       }),
       defineTool({
         name: "tool_describe",
@@ -215,10 +232,10 @@ export class ToolRegistry {
         execute: async ({ names }) => {
           const list = typeof names === "string" ? [names] : names;
           return {
-            tools: list.map((n) => {
-              const tool = this.#tools.get(n);
+            tools: await Promise.all(list.map(async (n) => {
+              const tool = await this.#resolve(this.#tools.get(n));
               return tool ? this.spec(tool) : { name: n, error: "Unknown tool" };
-            }),
+            })),
           };
         },
       }),

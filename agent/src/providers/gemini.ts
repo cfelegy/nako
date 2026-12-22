@@ -1,5 +1,5 @@
 /**
- * Google models two ways: the Gemini REST streaming API (API key), and the Antigravity CLI (`agy`)
+ * Google models two ways: Gemini via the AI SDK (API key), and the Antigravity CLI (`agy`)
  * driven through ACP on the user's Google sign-in. agy owns its own auth; we never read its token.
  */
 import { type AcpPromptPart, AgySession, type AgySessionOptions } from "./agy-acp.ts";
@@ -8,13 +8,13 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { span } from "../trace.ts";
+import { createGoogleGenerativeAI } from "@ai-sdk/google";
+import { sdkOptions, streamEvents } from "./ai-sdk.ts";
 import type { CredentialSource } from "./anthropic.ts";
-import { type FetchLike, PromptByteLimitError, ProviderHttpError, messageText, parseJsonObject, postJson, readSse } from "./http.ts";
-import type { AgentToolHost, ChatMessage, CompletionRequest, ContentPart, ProviderClient, StreamEvent, ToolCall, UsageStats } from "./types.ts";
+import { type FetchLike, PromptByteLimitError, messageText, parseJsonObject } from "./http.ts";
+import type { AgentToolHost, ChatMessage, CompletionRequest, ContentPart, ProviderClient, StreamEvent } from "./types.ts";
 
 export const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
-
-type Json = Record<string, unknown>;
 
 export type GeminiClientOptions = {
   id?: string;
@@ -22,44 +22,6 @@ export type GeminiClientOptions = {
   credentials: CredentialSource;
   fetch?: FetchLike;
 };
-
-export function toGeminiContents(messages: ChatMessage[]): { system: string[]; contents: Json[] } {
-  const system: string[] = [];
-  const contents: Json[] = [];
-  const names = new Map<string, string>();
-  const push = (role: "user" | "model", parts: Json[]) => {
-    if (parts.length === 0) return;
-    const last = contents.at(-1);
-    if (last?.role === role) (last.parts as Json[]).push(...parts);
-    else contents.push({ role, parts });
-  };
-  for (const msg of messages) {
-    if (msg.role === "system") {
-      system.push(messageText(msg.content));
-    } else if (msg.role === "user") {
-      const parts =
-        typeof msg.content === "string"
-          ? [{ text: msg.content }]
-          : msg.content.map((p) => (p.type === "text" ? { text: p.text } : { inlineData: { mimeType: p.mimeType, data: p.base64 } }));
-      push("user", parts);
-    } else if (msg.role === "assistant") {
-      const parts: Json[] = [];
-      const text = messageText(msg.content);
-      if (text) parts.push({ text });
-      for (const call of msg.toolCalls ?? []) {
-        names.set(call.id, call.name);
-        const part: Json = { functionCall: { name: call.name, args: call.arguments } };
-        if (call.signature) part.thoughtSignature = call.signature;
-        parts.push(part);
-      }
-      push("model", parts);
-    } else {
-      const name = msg.toolName ?? names.get(msg.toolCallId ?? "") ?? "tool";
-      push("user", [{ functionResponse: { name, response: { content: messageText(msg.content) } } }]);
-    }
-  }
-  return { system, contents };
-}
 
 export class GeminiClient implements ProviderClient {
   readonly id: string;
@@ -77,96 +39,25 @@ export class GeminiClient implements ProviderClient {
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
     const cred = await this.#credentials.get();
     if (cred.kind !== "api-key") throw new Error("Gemini needs GEMINI_API_KEY");
-    const converted = toGeminiContents(req.messages);
-    const systemText = [req.systemPrompt ?? "", ...converted.system].filter(Boolean).join("\n\n");
-    const generationConfig: Json = { thinkingConfig: { includeThoughts: true } };
-    if (req.maxTokens !== undefined) generationConfig.maxOutputTokens = req.maxTokens;
-    if (req.temperature !== undefined) generationConfig.temperature = req.temperature;
-    if (req.reasoningEffort) (generationConfig.thinkingConfig as Json).thinkingLevel = req.reasoningEffort;
-    const body: Json = { contents: converted.contents, generationConfig };
-    if (systemText) body.systemInstruction = { parts: [{ text: systemText }] };
-    if (req.tools?.length) {
-      body.tools = [
-        { functionDeclarations: req.tools.map((t) => ({ name: t.name, description: t.description, parametersJsonSchema: t.inputSchema })) },
-      ];
-    }
-
-    const model = req.model.replace(/^models\//, "");
-    const url = `${this.#baseUrl}/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
-    const res = await postJson(this.#fetch, this.id, url, { "x-goog-api-key": cred.apiKey }, body, req.signal);
-
-    const decoder = new GeminiStreamDecoder(this.id);
-    for await (const sse of readSse(res.body)) yield* decoder.handle(sse.data);
-    yield* decoder.finish();
+    const google = createGoogleGenerativeAI({
+      apiKey: cred.apiKey,
+      baseURL: `${this.#baseUrl}/v1beta`,
+      fetch: this.#fetch as typeof fetch,
+    });
+    const model = google.languageModel(encodeURIComponent(req.model.replace(/^models\//, "")));
+    const opened = model.doStream({
+      ...sdkOptions(req, "google"),
+      providerOptions: { google: { thinkingConfig: { includeThoughts: true, thinkingLevel: req.reasoningEffort } } },
+    });
+    yield* streamEvents(this.id, opened, "google");
   }
-}
-
-/** streamGenerateContent chunks → stream events. Usage is cumulative, so the last chunk wins. */
-class GeminiStreamDecoder {
-  readonly #provider: string;
-  #usage: UsageStats | null = null;
-  #finishReason = "stop";
-  #calls = 0;
-
-  constructor(provider: string) {
-    this.#provider = provider;
-  }
-
-  handle(raw: string): StreamEvent[] {
-    const chunk = parseJsonObject(raw);
-    if (chunk.error) {
-      const err = chunk.error as Json;
-      throw new ProviderHttpError(this.#provider, Number(err.code) || 500, String(err.message ?? raw));
-    }
-    if (chunk.usageMetadata) this.#usage = geminiUsage(chunk.usageMetadata as Json);
-    const candidate = ((chunk.candidates as Json[] | undefined) ?? [])[0];
-    if (!candidate) return [];
-    const parts = ((candidate.content as Json | undefined)?.parts as Json[] | undefined) ?? [];
-    const out = parts.flatMap((part) => this.#part(part));
-    if (typeof candidate.finishReason === "string" && this.#calls === 0) this.#finishReason = candidate.finishReason.toLowerCase();
-    return out;
-  }
-
-  #part(part: Json): StreamEvent[] {
-    if (part.functionCall) {
-      const fc = part.functionCall as Json;
-      const call: ToolCall = {
-        id: typeof fc.id === "string" && fc.id ? fc.id : `call_${this.#calls}`,
-        name: String(fc.name ?? ""),
-        arguments: (fc.args ?? {}) as Record<string, unknown>,
-      };
-      if (typeof part.thoughtSignature === "string") call.signature = part.thoughtSignature;
-      this.#calls++;
-      this.#finishReason = "tool_calls";
-      return [{ type: "tool-call", call }];
-    }
-    if (typeof part.text !== "string" || !part.text) return [];
-    return [part.thought ? { type: "reasoning-delta", text: part.text } : { type: "text-delta", text: part.text }];
-  }
-
-  finish(): StreamEvent[] {
-    const out: StreamEvent[] = this.#usage ? [{ type: "usage", usage: this.#usage }] : [];
-    out.push({ type: "done", finishReason: this.#finishReason });
-    return out;
-  }
-}
-
-function geminiUsage(u: Json): UsageStats {
-  const thoughts = Number(u.thoughtsTokenCount ?? 0);
-  return {
-    inputTokens: Number(u.promptTokenCount ?? 0),
-    outputTokens: Number(u.candidatesTokenCount ?? 0) + thoughts,
-    cacheReadTokens: Number(u.cachedContentTokenCount ?? 0),
-    reasoningTokens: thoughts,
-  };
 }
 
 // ── Antigravity CLI ──────────────────────────────────────────────────────────────────────────
 
 // The CLI has clipped flattened user prompts around 192 KB without returning an error.
 const AGY_PROMPT_LIMIT_BYTES = 180_000;
-// A warm agy process holds ~300 MB, so keep few and let idle ones go.
-const AGY_WARM_LIMIT = 6;
+// A warm agy process holds ~300 MB, so let idle ones go.
 const AGY_IDLE_MS = 15 * 60_000;
 
 type Image = Extract<ContentPart, { type: "image" }>;
@@ -224,6 +115,7 @@ type WarmSession = {
   images: Image[];
   /** Rows agy wrote itself during its last turn; Nako stores them, but agy needs no copy. */
   ownCalls: Set<string>;
+  steers: string[];
   ownAnswer: string;
   busy: boolean;
   idle?: ReturnType<typeof setTimeout>;
@@ -232,7 +124,12 @@ type WarmSession = {
 /** The messages agy hasn't seen yet, without the ones it wrote itself; null when the history diverged. */
 function unseen(warm: WarmSession, messages: ChatMessage[], prints: string[]): ChatMessage[] | null {
   if (prints.length <= warm.seen.length || warm.seen.some((print, i) => prints[i] !== print)) return null;
-  return messages.slice(warm.seen.length).filter(msg => {
+  let steer = 0;
+  return messages.slice(warm.seen.length).filter((msg, index) => {
+    if (msg.role === "user" && prints[warm.seen.length + index] === warm.steers[steer]) {
+      steer++;
+      return false;
+    }
     if (msg.role === "tool") return !warm.ownCalls.has(msg.toolCallId ?? "");
     if (msg.role !== "assistant") return true;
     if (msg.toolCalls?.length) return !msg.toolCalls.every(call => warm.ownCalls.has(call.id));
@@ -242,7 +139,7 @@ function unseen(warm: WarmSession, messages: ChatMessage[], prints: string[]): C
 
 export type AntigravityClientOptions = {
   id?: string;
-  profileHome?: string;
+  rootHome?: string;
   /** Path to the Antigravity ACP executable. */
   command: string;
   /** Extra argv before our flags (tests point this at a script). */
@@ -258,15 +155,15 @@ export class AntigravityClient implements ProviderClient {
   readonly #env: Record<string, string | undefined>;
 
   readonly #timeoutMs: number;
-  readonly #profileHome?: string;
-  /** Live conversations by chat, least recently used first. */
+  readonly #rootHome?: string;
+  /** Live conversations by chat. */
   readonly #warm = new Map<string, WarmSession>();
   #closed = false;
 
   constructor(options: AntigravityClientOptions) {
     this.id = options.id ?? "antigravity";
     this.#command = options.command;
-    this.#profileHome = options.profileHome;
+    this.#rootHome = options.rootHome;
     this.#timeoutMs = options.timeoutMs ?? 180_000;
     this.#args = options.args ?? [];
     this.#env = options.env ?? process.env;
@@ -289,30 +186,28 @@ export class AntigravityClient implements ProviderClient {
     const prints = req.messages.map(fingerprint);
     const reusable = current && current.key === key && current.session.alive ? unseen(current, req.messages, prints) : null;
     if (current && reusable?.length) {
-      yield* this.#continue(req.sessionId, current, reusable, prints, host, req.signal);
+      yield* this.#continue(req.sessionId, current, reusable, prints, req);
       return;
     }
     if (current) this.#drop(req.sessionId, current);
     checkPromptBytes(this.id, formatAgyPrompt(req.messages), instructions);
     const session = await span("agy open session", () => AgySession.open({ ...options, cwd }));
-    const fresh: WarmSession = { key, session, seen: [], images: [], ownCalls: new Set(), ownAnswer: "", busy: false };
-    yield* this.#continue(req.sessionId, fresh, req.messages, prints, host, req.signal);
+    const fresh: WarmSession = { key, session, seen: [], images: [], ownCalls: new Set(), steers: [], ownAnswer: "", busy: false };
+    yield* this.#continue(req.sessionId, fresh, req.messages, prints, req);
   }
 
   #workspace(req: CompletionRequest): string | undefined {
     if (req.agentHost?.nativeTools) return req.agentHost.cwd;
-    if (!this.#profileHome || !req.sessionId) return undefined;
-    const cwd = join(this.#profileHome, "cache", "agy-workspaces", createHash("sha256").update(req.sessionId).digest("hex"));
+    if (!this.#rootHome || !req.sessionId) return undefined;
+    const cwd = join(this.#rootHome, "cache", "agy-workspaces", createHash("sha256").update(req.sessionId).digest("hex"));
     mkdirSync(cwd, { recursive: true, mode: 0o700 });
     return cwd;
   }
 
   /** Sends the messages agy hasn't seen and keeps the conversation for the chat's next request. */
   async *#continue(sessionId: string, warm: WarmSession, delta: ChatMessage[], prints: string[],
-    host: AgentToolHost | undefined, signal: AbortSignal | undefined): AsyncGenerator<StreamEvent> {
-    this.#warm.delete(sessionId);
+    req: CompletionRequest): AsyncGenerator<StreamEvent> {
     this.#warm.set(sessionId, warm);
-    this.#evict();
     const images = [...warm.images];
     const prompt = formatAgyPrompt(delta, images);
     if (warm.seen.length) checkPromptBytes(this.id, prompt, "");
@@ -321,8 +216,23 @@ export class AntigravityClient implements ProviderClient {
     const ownCalls = new Set<string>();
     let answer = "";
     let finished = false;
+    const steers: string[] = [];
     try {
-      for await (const event of warm.session.prompt(prompt, host, signal, this.#timeoutMs)) {
+      const stream = warm.session.prompt(prompt, req.agentHost, req.signal, send => {
+        req.setSteer?.(send && (async (message, save) => {
+          const next = [...images];
+          const parts = formatAgyPrompt([message], next);
+          checkPromptBytes(this.id, parts, "");
+          return send(parts, async confirmed => {
+            await save(confirmed);
+            if (confirmed) {
+              images.push(...next.slice(images.length));
+              steers.push(fingerprint(message));
+            }
+          });
+        }));
+      });
+      for await (const event of stream) {
         if (event.type === "provider-tool-start") { ownCalls.add(event.call.id); answer = ""; }
         if (event.type === "text-delta") answer += event.text;
         if (event.type === "done") finished = true;
@@ -331,7 +241,7 @@ export class AntigravityClient implements ProviderClient {
     } finally {
       warm.busy = false;
       if (!this.#closed && finished && warm.session.alive) {
-        Object.assign(warm, { seen: prints, images, ownCalls, ownAnswer: answer });
+        Object.assign(warm, { seen: prints, images, ownCalls, steers, ownAnswer: answer });
         warm.idle = setTimeout(() => this.#drop(sessionId, warm), AGY_IDLE_MS);
         warm.idle.unref?.();
       } else {
@@ -347,7 +257,7 @@ export class AntigravityClient implements ProviderClient {
     const scratch = options.cwd ? undefined : mkdtempSync(join(tmpdir(), "nako-agy-"));
     const session = await span("agy open session", () => AgySession.open({ ...options, cwd: options.cwd ?? scratch! }));
     try {
-      yield* session.prompt(prompt, host, options.signal, options.timeoutMs);
+      yield* session.prompt(prompt, host, options.signal);
     } finally {
       await session.close();
       if (scratch) rmSync(scratch, { recursive: true, force: true });
@@ -358,13 +268,6 @@ export class AntigravityClient implements ProviderClient {
     clearTimeout(warm.idle);
     if (this.#warm.get(sessionId) === warm) this.#warm.delete(sessionId);
     void warm.session.close();
-  }
-
-  #evict(): void {
-    for (const [sessionId, warm] of this.#warm) {
-      if (this.#warm.size <= AGY_WARM_LIMIT) return;
-      if (!warm.busy) this.#drop(sessionId, warm);
-    }
   }
 
   async close(): Promise<void> {
@@ -394,10 +297,23 @@ function checkPromptBytes(id: string, prompt: AcpPromptPart[], instructions: str
   if (bytes > AGY_PROMPT_LIMIT_BYTES) throw new PromptByteLimitError(id, AGY_PROMPT_LIMIT_BYTES, bytes);
 }
 
+/** A fresh chat-only conversation, with no workspace, tools or process shared with another turn. */
+export async function* streamMemberAgy(req: CompletionRequest, command: string, env: NodeJS.ProcessEnv, cwd: string) {
+  const prompt = formatAgyPrompt(req.messages);
+  checkPromptBytes("antigravity", prompt, req.systemPrompt ?? "");
+  const session = await AgySession.open({ command: [command], cwd, env, member: true, tools: [], model: req.model,
+    systemPrompt: req.systemPrompt, timeoutMs: 180_000, signal: req.signal });
+  try {
+    yield* session.prompt(prompt, undefined, req.signal);
+  } finally {
+    await session.close();
+  }
+}
+
 /** `agy models` → exact ids and names, or [] when the CLI is missing or signed out. */
-export async function listAgyModels(command: string, timeoutMs = 20_000): Promise<Array<{ id: string; name: string }>> {
-  const proc = Bun.spawn([command, "models"], { stdout: "pipe", stderr: "ignore", stdin: "ignore" });
-  const timer = setTimeout(() => proc.kill(), timeoutMs);
+export async function listAgyModels(command: string, timeoutMs = 20_000, options?: { cwd: string; env: NodeJS.ProcessEnv }): Promise<Array<{ id: string; name: string }>> {
+  const proc = Bun.spawn([command, "models"], { ...options, stdout: "pipe", stderr: "ignore", stdin: "ignore" });
+  const timer = setTimeout(() => proc.kill("SIGKILL"), timeoutMs);
   try {
     const text = await new Response(proc.stdout).text();
     if ((await proc.exited) !== 0) return [];

@@ -10,7 +10,7 @@ const SIGNIN_TTL_MS = 15 * 60 * 1000;
 
 export type McpSignInStatus = "authorization_required" | "approved" | "error" | "cancelled";
 
-/** What the Portal shows for a sign-in (the same shape the Python backend returned). */
+/** Sign-in status and browser instructions shown in Portal. */
 export type McpSignInSnapshot = {
   flow_id: string;
   server_name: string;
@@ -26,7 +26,6 @@ export type McpCallbackOutcome = "ok" | "failed" | "rejected" | "expired";
 
 type Flow = {
   id: string;
-  profile: string;
   name: string;
   store: McpTokenStore;
   createdAt: number;
@@ -76,17 +75,28 @@ export class McpSignIns {
    * server may only accept addresses on this machine); otherwise a new client is registered with
    * the Portal's callback.
    */
-  async start(profile: string, name: string, serverUrl: string, store: McpTokenStore, portalRedirect: string): Promise<McpSignInSnapshot> {
+  async start(
+    name: string,
+    serverUrl: string,
+    store: McpTokenStore,
+    portalRedirect: string,
+    // A pre-registered OAuth client (servers without dynamic registration, e.g. Google), scopes and extra auth params.
+    opts: { client?: OAuthClientInformationMixed; scope?: string; extraParams?: Record<string, string> } = {},
+  ): Promise<McpSignInSnapshot> {
     this.#expire();
-    if ([...this.#flows.values()].some((f) => f.profile === profile && f.name === name && f.status === "authorization_required")) {
+    if ([...this.#flows.values()].some((f) => f.name === name && f.status === "authorization_required")) {
       throw new Error(`A sign-in for ${name} is already open`);
     }
     const info = await discoverOAuthServerInfo(serverUrl, { fetchFn: this.#fetch });
     const metadata = info.authorizationServerMetadata;
+    if (opts.client) store.saveClientInformation({ ...opts.client, redirect_uris: [portalRedirect] } as OAuthClientInformationMixed);
     let client = store.clientInformation();
     let redirectUri: string;
     const registered = client && "redirect_uris" in client ? (client.redirect_uris as string[]) : [];
-    if (client && registered.length > 0) {
+    if (opts.client) {
+      client = { ...opts.client, redirect_uris: [portalRedirect] } as OAuthClientInformationMixed;
+      redirectUri = portalRedirect;
+    } else if (client && registered.length > 0) {
       redirectUri = registered.includes(portalRedirect) ? portalRedirect : registered[0]!;
     } else {
       client = await registerClient(info.authorizationServerUrl, {
@@ -109,12 +119,13 @@ export class McpSignIns {
       metadata,
       clientInformation: client,
       redirectUrl: redirectUri,
+      scope: opts.scope,
       state,
       resource,
     });
+    for (const [k, v] of Object.entries(opts.extraParams ?? {})) authorizationUrl.searchParams.set(k, v);
     const flow: Flow = {
       id: randomBytes(18).toString("base64url"),
-      profile,
       name,
       store,
       createdAt: Date.now(),
@@ -149,7 +160,7 @@ export class McpSignIns {
   async callback(
     name: string,
     params: { code?: string | null; state?: string | null; error?: string | null; iss?: string | null },
-  ): Promise<{ outcome: McpCallbackOutcome; flow?: { profile: string; name: string } }> {
+  ): Promise<{ outcome: McpCallbackOutcome; flow?: { name: string } }> {
     this.#expire();
     const state = params.state ?? "";
     const flow = state ? [...this.#flows.values()].find((f) => f.name === name && sameSecret(f.state, state)) : undefined;
@@ -180,7 +191,7 @@ export class McpSignIns {
       return fail(errorText(err));
     }
     flow.status = "approved";
-    return { outcome: "ok", flow: { profile: flow.profile, name: flow.name } };
+    return { outcome: "ok", flow: { name: flow.name } };
   }
 
   #snapshot(flow: Flow): McpSignInSnapshot {

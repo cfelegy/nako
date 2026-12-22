@@ -1,6 +1,5 @@
 /**
- * Thumbs up and down on Nako's replies, from any platform. Each sent Slack or Discord message is
- * remembered with the reply it carried, so a reaction on it links back to the saved transcript row.
+ * Reaction votes link to saved replies by recorded platform message id, with a text fallback.
  */
 import type { SessionStore } from "./sessions.ts";
 
@@ -44,7 +43,7 @@ export class VoteStore {
     // A channel's chats: the channel itself, its threads, and guests' own chats in it.
     const rows = await db.selectFrom("messages").innerJoin("sessions", "sessions.id", "messages.session_id")
       .select(["messages.id", "messages.session_id", "messages.content"])
-      .where("sessions.source", "=", platform).where("messages.role", "=", "assistant")
+      .where("sessions.account_id", "=", "default").where("sessions.source", "=", platform).where("messages.role", "=", "assistant")
       .where((eb) => eb.or([eb("sessions.chat_id", "=", channel), eb("sessions.chat_id", "like", `${channel}:%`)]))
       .orderBy("messages.id", "desc").limit(500).execute();
     // A long reply goes out as several messages; any one of them is part of the saved reply.
@@ -54,13 +53,13 @@ export class VoteStore {
 
   /** Records one person's vote on one message, replacing their earlier vote there. */
   async cast(input: {
-    platform: string; channel: string; messageId: string; voter: string; voterName: string | null; profile: string;
+    platform: string; channel: string; messageId: string; voter: string; voterName: string | null;
     vote: Vote; text?: string | null; reply?: { sessionId: string; rowId: number };
   }): Promise<void> {
     const reply = input.reply ?? await this.#reply(input.platform, input.channel, input.messageId, input.text ?? null);
     const row = {
       platform: input.platform, channel: input.channel, message_id: input.messageId, voter: input.voter, voter_name: input.voterName,
-      profile: input.profile, vote: input.vote, session_id: reply?.sessionId ?? null, row_id: reply?.rowId ?? null,
+      profile: "default", vote: input.vote, session_id: reply?.sessionId ?? null, row_id: reply?.rowId ?? null,
       text: input.text ?? null, voted_at: Date.now() / 1000,
     };
     await this.#store.db.insertInto("reply_votes").values(row)

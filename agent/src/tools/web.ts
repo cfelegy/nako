@@ -70,7 +70,7 @@ export function htmlToMarkdown(html: string, baseUrl?: string): { title: string;
 }
 
 export type WebDeps = {
-  profileHome: string;
+  rootHome: string;
   env?: Record<string, string | undefined>;
   fetch?: Fetch;
 };
@@ -166,7 +166,7 @@ export function createWebTools(deps: WebDeps): RegisteredTool[] {
       let text: string;
       if (type.includes("pdf") || url.toLowerCase().endsWith(".pdf")) {
         if (!which("pdftotext")) return { url, title, content: "", error: "PDF needs pdftotext (poppler-utils)" };
-        const pdf = join(scratchDir(deps.profileHome), `web-${Date.now()}.pdf`);
+        const pdf = join(scratchDir(deps.rootHome), `web-${Date.now()}.pdf`);
         writeFileSync(pdf, Buffer.from(await res.arrayBuffer()));
         const out = await run(["pdftotext", "-layout", pdf, "-"], { timeoutMs: 60_000 });
         if (out.exitCode !== 0) return { url, title, content: "", error: `pdftotext failed: ${out.stderr.trim()}` };
@@ -179,7 +179,7 @@ export function createWebTools(deps: WebDeps): RegisteredTool[] {
         text = await res.text();
       }
       if (text.length > charLimit) {
-        const path = spill(deps.profileHome, "web-extract", text);
+        const path = spill(deps.rootHome, "web-extract", text);
         return {
           url,
           title,

@@ -4,7 +4,8 @@ import type { Subprocess } from "bun";
 import { z } from "zod";
 import type { ToolContext } from "../providers/types.ts";
 import { defineTool, type RegisteredTool, type ToolRegistry } from "./registry.ts";
-import { headTail, scratchDir } from "./shared.ts";
+import { headTail, scratchDir, watchJob } from "./shared.ts";
+import { redactLogin, workEnvironment } from "./work-env.ts";
 
 export type WorkerLanguage = "python" | "bun";
 export type ToolHandler = (name: string, args: Record<string, unknown>) => Promise<unknown>;
@@ -170,37 +171,42 @@ type WorkerMessage =
   | { type: "tool"; id: number; name: string; arguments: Record<string, unknown> }
   | { type: "done"; id: number; stdout: string; error: string | null };
 
+type ExecOptions = { handler?: ToolHandler; timeoutMs: number; maxToolCalls: number; signal?: AbortSignal };
 export type ExecOutcome = { stdout: string; stderr: string; error: string | null; tool_calls: number; timed_out?: boolean };
 
 /** A long-lived Python or Bun process that runs code and calls back into host tools over JSON lines. */
 export class CodeWorker {
   readonly language: WorkerLanguage;
-  readonly #handler: ToolHandler;
+  readonly fingerprint: string;
+  readonly #handler?: ToolHandler;
   readonly #proc: Subprocess<"pipe", "pipe", "pipe">;
   #stderr = "";
   #listener: ((msg: WorkerMessage) => void) | null = null;
   #alive = true;
   #execSeq = 0;
+  #queue = Promise.resolve();
 
   constructor(options: {
     language: WorkerLanguage;
-    profileHome: string;
+    rootHome: string;
     cwd: string;
-    handler: ToolHandler;
+    handler?: ToolHandler;
     params?: Record<string, string[]>;
     globals?: string[];
-    env?: Record<string, string>;
+    env?: NodeJS.ProcessEnv;
+    fingerprint?: string;
   }) {
     this.language = options.language;
+    this.fingerprint = options.fingerprint ?? "";
     this.#handler = options.handler;
-    const dir = join(scratchDir(options.profileHome), "workers");
+    const dir = join(scratchDir(options.rootHome), "workers");
     mkdirSync(dir, { recursive: true });
     const script = join(dir, options.language === "python" ? "nako_worker.py" : "nako_worker.mjs");
     writeFileSync(script, options.language === "python" ? PYTHON_WORKER : BUN_WORKER, "utf8");
     const argv = options.language === "python" ? ["python3", "-u", "-P", script] : [process.execPath, script];
     this.#proc = Bun.spawn(argv, {
       cwd: options.cwd,
-      env: { ...process.env, ...options.env, PYTHONUNBUFFERED: "1" },
+      env: { ...(options.env ?? process.env), PYTHONUNBUFFERED: "1" },
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -221,8 +227,9 @@ export class CodeWorker {
   }
 
   async #watchExit(): Promise<void> {
-    await this.#proc.exited;
+    const code = await this.#proc.exited;
     this.#alive = false;
+    this.#listener?.({ type: "done", id: this.#execSeq, stdout: "", error: `Worker exited with code ${code}` });
   }
 
   async #readStderr(): Promise<void> {
@@ -249,7 +256,15 @@ export class CodeWorker {
     this.#alive = false;
   }
 
-  async exec(code: string, options: { timeoutMs: number; maxToolCalls: number }): Promise<ExecOutcome> {
+  exec(code: string, options: ExecOptions): Promise<ExecOutcome> {
+    // Each snippet owns the worker's input and listener until it finishes, including tool round trips.
+    const result = this.#queue.then(() => this.#run(code, options));
+    this.#queue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  #run(code: string, options: ExecOptions): Promise<ExecOutcome> {
+    options.signal?.throwIfAborted();
     if (!this.#alive) throw new Error("worker has exited");
     const id = ++this.#execSeq;
     const stderrStart = this.#stderr.length;
@@ -264,10 +279,6 @@ export class CodeWorker {
         this.kill();
         finish({ stdout: "", error: `Timed out after ${options.timeoutMs / 1000}s; the worker was restarted and its state is gone`, timed_out: true });
       }, options.timeoutMs);
-      void (async () => {
-        const codeNum = await this.#proc.exited;
-        if (this.#listener) finish({ stdout: "", error: `Worker exited with code ${codeNum}` });
-      })();
       this.#listener = (msg) => {
         if (msg.type === "done" && msg.id === id) {
           finish({ stdout: msg.stdout, error: msg.error });
@@ -282,7 +293,9 @@ export class CodeWorker {
         void (async () => {
           let reply: Record<string, unknown>;
           try {
-            reply = { result: (await this.#handler(msg.name, msg.arguments ?? {})) ?? null };
+            const handler = options.handler ?? this.#handler;
+            if (!handler) throw new Error("Tool calls unavailable");
+            reply = { result: (await handler(msg.name, msg.arguments ?? {})) ?? null };
           } catch (err) {
             reply = { raise: err instanceof Error ? err.message : String(err) };
           }
@@ -311,8 +324,12 @@ function paramOrder(registry: ToolRegistry): Record<string, string[]> {
 export class CodeWorkerPool {
   readonly #workers = new Map<string, CodeWorker>();
 
-  get(key: string): CodeWorker | undefined {
+  get(key: string, fingerprint = ""): CodeWorker | undefined {
     const w = this.#workers.get(key);
+    if (w && w.fingerprint !== fingerprint) {
+      this.reset(key);
+      return;
+    }
     return w?.alive ? w : undefined;
   }
 
@@ -333,7 +350,7 @@ export class CodeWorkerPool {
 
 export function createExecuteCodeTools(deps: {
   registry: ToolRegistry;
-  profileHome: string;
+  rootHome: string;
   pool?: CodeWorkerPool;
   maxToolCalls?: number;
 }): RegisteredTool[] {
@@ -351,24 +368,31 @@ export function createExecuteCodeTools(deps: {
         timeout_s: z.number().int().min(1).max(300).default(300),
       }),
       execute: async ({ code, language, reset, timeout_s }, ctx: ToolContext) => {
-        const key = `${ctx.sessionId}:${language}`;
+        const registry = ctx.registry ?? deps.registry;
+        const { env, secrets, fingerprint } = await workEnvironment(ctx);
+        const key = `${ctx.sessionId}:${language}:${ctx.work?.scope ?? ""}`;
         if (reset) pool.reset(key);
-        let worker = pool.get(key);
+        let worker = pool.get(key, fingerprint);
         if (!worker) {
           worker = new CodeWorker({
             language,
-            profileHome: deps.profileHome,
+            rootHome: deps.rootHome,
             cwd: ctx.cwd,
-            params: paramOrder(deps.registry),
-            handler: (name, args) =>
-              name === "execute_code"
-                ? Promise.resolve({ error: "execute_code cannot call itself" })
-                : deps.registry.call(name, args, ctx),
+            env, fingerprint, params: paramOrder(registry),
           });
           pool.set(key, worker);
         }
-        const outcome = await worker.exec(code, { timeoutMs: timeout_s * 1000, maxToolCalls });
-        return { ...outcome, stdout: headTail(outcome.stdout, 50_000).text };
+        // A persistent interpreter can serve several messages. Reply to the one that started this work.
+        const pending = worker.exec(code, {
+          timeoutMs: timeout_s * 1000, maxToolCalls, signal: ctx.signal,
+          handler: (name, args) => name === "execute_code"
+            ? Promise.resolve({ error: "execute_code cannot call itself" })
+            : registry.call(name, args, ctx),
+        });
+        watchJob(ctx.checkJob, () => worker.kill(), pending);
+        const outcome = await pending;
+        return { ...outcome, stdout: headTail(redactLogin(outcome.stdout, secrets), 50_000).text,
+          stderr: redactLogin(outcome.stderr, secrets), error: outcome.error && redactLogin(outcome.error, secrets) };
       },
     }),
   ];

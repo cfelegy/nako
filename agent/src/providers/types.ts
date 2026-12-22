@@ -1,3 +1,5 @@
+import type { WorkAccess } from "../tools/work-env.ts";
+import type { ToolRegistry } from "../tools/registry.ts";
 import type { z } from "zod";
 
 export type ContentPart =
@@ -37,18 +39,22 @@ export type ToolSchemaSpec = {
   inputSchema: Record<string, unknown>;
 };
 
+/** A provider can accept one queued user message during the current prompt. */
+export type LiveSteer = (message: ChatMessage, save: (confirmed: boolean) => Promise<void>) => Promise<boolean>;
+
 export type AgentToolHost = {
   cwd: string;
   nativeTools: boolean;
   tools: ToolSchemaSpec[];
   execute(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
-  approve(title: string, args: Record<string, unknown>, signal: AbortSignal): Promise<boolean>;
+  approve(title: string, args: Record<string, unknown>, signal: AbortSignal, reads?: Set<string>): Promise<boolean>;
 };
 
 export type CompletionRequest = {
   sessionId?: string;
   /** Where the chat lives (portal, slack, cron...). Providers use it to tell people from scheduled work. */
   source?: string;
+  setSteer?: (send?: LiveSteer) => void;
   agentHost?: AgentToolHost;
   model: string;
   systemPrompt?: string;
@@ -92,8 +98,21 @@ export interface ProviderClient {
 
 export type ToolContext = {
   sessionId: string;
-  profileName: string;
-  profileHome: string;
+  accountId: string;
+  /** Keep requester attribution and chat delivery separate from host access. */
+  restricted?: boolean;
+  /** Verified coworker turn using the owner's resources, never an account change. */
+  coworkerAccess?: boolean;
+  checkAccess?: () => Promise<void>;
+  work?: WorkAccess;
+  registry?: ToolRegistry;
+  checkJob?: () => Promise<void>;
+  coworker?: {
+    origin: string;
+    spawn: (task: { brief: string; title?: string; cwd?: string; to?: string }) => Promise<{ session_id: string }>;
+  };
+  disabledTools?: ReadonlySet<string>;
+  rootHome: string;
   cwd: string;
   platform?: string;
   chatId?: string;

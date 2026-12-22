@@ -1,0 +1,56 @@
+{
+  "$schema": "./agent/node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "unicorn", "import", "promise", "oxc"],
+  "categories": {
+    "correctness": "error",
+    "suspicious": "error",
+    "perf": "error"
+  },
+  "env": {
+    "es2024": true,
+    "node": true
+  },
+  "ignorePatterns": ["node_modules/**", "dist/**"],
+  "rules": {
+    "eslint/no-await-in-loop": "off",
+    "eslint/complexity": ["error", { "max": 20 }],
+    "eslint/max-lines-per-function": [
+      "error",
+      { "max": 180, "skipBlankLines": true, "skipComments": true }
+    ],
+    "import/no-unassigned-import": "error"
+  },
+  "overrides": [
+    {
+      "files": ["agent/src/**/*.ts", "agent/tests/**/*.ts"],
+      "rules": {
+        "eslint/no-restricted-imports": ["error", { "patterns": [
+          { "group": ["**/portal/**", "**/clients/**"], "message": "The standalone agent cannot depend on Portal or clients." }
+        ] }]
+      }
+    },
+    {
+      "files": ["portal/server/gateway/modules/*/**/*.ts"],
+      "rules": {
+        "eslint/no-restricted-imports": ["error", { "patterns": [
+          { "group": ["../**", "!../api.ts"], "message": "A module imports only modules/api.ts and its own folder." }
+        ] }]
+      }
+    },
+    {
+      "files": ["portal/server/gateway/**/*.ts"],
+      "excludeFiles": ["portal/server/gateway/modules/**", "portal/server/gateway/tests/**"],
+      "rules": {
+        "eslint/no-restricted-imports": ["error", { "patterns": [
+          { "group": ["**/modules/*/**"], "message": "The gateway reads modules through modules/index.ts." }
+        ] }]
+      }
+    },
+    {
+      "files": ["agent/tests/**/*.ts", "portal/server/gateway/tests/**/*.ts"],
+      "rules": {
+        "typescript/no-non-null-assertion": "off"
+      }
+    }
+  ]
+}

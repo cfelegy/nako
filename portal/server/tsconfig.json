@@ -15,5 +15,5 @@
     "noFallthroughCasesInSwitch": true,
     "types": ["bun"]
   },
-  "include": ["*.ts", "routes/**/*.ts", "parity/*.ts", "transcript/**/*.ts", "prs/**/*.ts", "machine/**/*.ts", "overview/**/*.ts", "voice/**/*.ts", "auth/**/*.ts", "hub/**/*.ts"]
+  "include": ["*.ts", "store/**/*.ts", "routes/**/*.ts", "transcript/**/*.ts", "machine/**/*.ts", "overview/**/*.ts", "voice/**/*.ts", "auth/**/*.ts", "hub/**/*.ts", "gateway/**/*.ts", "../../agent/bin/*.ts"]
 }

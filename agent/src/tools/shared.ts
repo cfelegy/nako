@@ -9,15 +9,15 @@ export function expandPath(path: string, cwd: string): string {
   return isAbsolute(p) ? resolve(p) : resolve(cwd, p);
 }
 
-export function scratchDir(profileHome: string): string {
-  const dir = join(profileHome, "cache", "scratch");
+export function scratchDir(rootHome: string): string {
+  const dir = join(rootHome, "cache", "scratch");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
 }
 
 /** Saves full text that was too large to return inline; returns the file path. */
-export function spill(profileHome: string, prefix: string, text: string): string {
-  const path = join(scratchDir(profileHome), `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`);
+export function spill(rootHome: string, prefix: string, text: string): string {
+  const path = join(scratchDir(rootHome), `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`);
   writeFileSync(path, text, "utf8");
   return path;
 }
@@ -60,6 +60,21 @@ export function bashPath(
 }
 
 export type RunResult = { stdout: string; stderr: string; exitCode: number };
+
+// Login changes can come from a different process. Keep checking while a
+// coworker's host command is alive, including after a background turn ends.
+export function watchJob(check: (() => Promise<void>) | undefined, stop: () => void, done: Promise<unknown>) {
+  if (!check) return;
+  let active = true;
+  const tick = async () => {
+    try { await check(); }
+    catch { if (active) stop(); return; }
+    if (active) timer = setTimeout(tick, 500);
+  };
+  let timer = setTimeout(tick, 500);
+  const clear = () => { active = false; clearTimeout(timer); };
+  void done.then(clear, clear);
+}
 
 export async function run(
   argv: string[],

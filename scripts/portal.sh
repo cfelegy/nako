@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Starts this release's portal server for <server.json> on Bun (portal/server/serve.ts), whatever
-# server.json's `front` says. A portal that can't start logs why and exits non-zero.
+# Check the front settings and backend build before starting this release's Portal server.
 set -uo pipefail
 release=$(cd "$(dirname "$0")/.." && pwd)
 config=$1

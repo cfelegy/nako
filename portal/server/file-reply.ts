@@ -27,7 +27,7 @@ function range(value: string, size: number): [number, number] | null {
   return start >= end ? null : [Number(start), Number(end)];
 }
 
-/** Serve a cached file with the validators and single byte ranges used by the Python portal. */
+/** Serve a cached file with HTTP preconditions, cache validation and single byte ranges. */
 export function fileReply(request: Request, path: string, headers: Headers) {
   const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
   if (!stat?.isFile()) return new Response(null, { status: 404, headers });

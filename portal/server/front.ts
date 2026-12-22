@@ -9,7 +9,7 @@ type Owned = { native: NativeSocket };
 const MAX_BODY = 256 * 1024 * 1024;
 const MAX_FRAME = 128 * 1024 * 1024;
 
-/** One public listener: `native` answers every request, the unlisted ones as aiohttp would. */
+/** Loopback listener for HTTP requests and WebSocket upgrades forwarded from the public port. */
 export function front(port: number, native: Native) {
   async function answer(request: Request, server: Server<Owned>): Promise<Response | undefined> {
     try {
@@ -19,7 +19,7 @@ export function front(port: number, native: Native) {
       return new Response("Handshake error", { status: 400, headers: { "Content-Type": "text/plain; charset=utf-8" } });
     } catch (error) {
       if (!(error instanceof DropConnection)) throw error;
-      // Closes the connection unanswered, as aiohttp does.
+      // Let the connection time out without sending an HTTP response.
       server.timeout(request, 1);
       return new Promise<Response>(() => {});
     }

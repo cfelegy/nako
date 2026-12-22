@@ -8,6 +8,7 @@ WorkingDirectory=%h
 ExecStart=/usr/bin/bash %h/.local/share/nako/current/scripts/portal.sh %h/.nako/nako-portal/server.json
 Restart=on-failure
 RestartSec=2
+TimeoutStopSec=5
 
 [Install]
 WantedBy=default.target
